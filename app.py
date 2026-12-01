@@ -1,4 +1,4 @@
-)import streamlit as st
+import streamlit as st
 import pandas as pd
 import requests
 from datetime import datetime, timezone, timedelta
@@ -1576,4 +1576,4 @@ else:
                         except Exception:
                             fallback_err = "⚠️ AI service is temporarily unavailable. Please try again shortly."
                             st.warning(fallback_err)
-                            st.session_state.ai_chat_history.append({"role": "assistant", "content": fallback_err}
+                            st.session_state.ai_chat_history.append({"role": "assistant", "content": fallback_err}) 
