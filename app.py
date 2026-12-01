@@ -35,8 +35,8 @@ RESEND_API_KEY = st.secrets.get("RESEND_API_KEY", "")
 OTP_FROM_EMAIL = st.secrets.get("OTP_FROM_EMAIL", "onboarding@resend.dev")
 BREVO_API_KEY = st.secrets.get("BREVO_API_KEY", "")
 BREVO_SENDER_EMAIL = st.secrets.get("BREVO_SENDER_EMAIL", "")
-DEFAULT_WEB_APP_URL = st.secrets.get("SHEET_WEB_APP_URL", st.secrets.get("GOOGLE_SHEET_WEB_APP_URL", ""))
-DEFAULT_CSV_URL = st.secrets.get("SHEET_CSV_URL", st.secrets.get("GOOGLE_SHEET_CSV_URL", ""))
+DEFAULT_WEB_APP_URL = st.secrets.get("SHEET_WEB_APP_URL", st.secrets.get("GOOGLE_SHEET_WEB_APP_URL", st.secrets.get("APPS_SCRIPT_URL", "")))
+DEFAULT_CSV_URL = st.secrets.get("SHEET_CSV_URL", st.secrets.get("GOOGLE_SHEET_CSV_URL", st.secrets.get("GOOGLE_SHEET_CSV", "")))
 ADMIN_EMAILS = [
     e.strip().lower()
     for e in str(st.secrets.get("ADMIN_EMAILS", "admin,faisal")).split(",")
@@ -633,17 +633,36 @@ def build_full_financial_context(df_exp: pd.DataFrame, df_d: pd.DataFrame) -> st
         f"Recent Transactions -> {recent_str}."
     )
 
+# --- SHARED SHEET BY DEFAULT (NO SEPARATE CSV NEEDED FOR SHABANA/OTHERS) ---
 def get_active_web_app_url() -> str:
     prof = db_get_user(st.session_state.get("user", ""))
     if prof and prof.get("sheet_url"):
         return prof["sheet_url"].strip()
-    return ""
+    return (DEFAULT_WEB_APP_URL or "").strip()
 
 def get_active_csv_url() -> str:
     prof = db_get_user(st.session_state.get("user", ""))
     if prof and prof.get("csv_url"):
         return prof["csv_url"].strip()
-    return ""
+    return (DEFAULT_CSV_URL or "").strip()
+
+def filter_df_by_user(df: pd.DataFrame, username: str) -> pd.DataFrame:
+    """Divides shared sheet data per user automatically: Admin sees all; each user sees only their own rows."""
+    if df is None or df.empty:
+        return pd.DataFrame(columns=['Date', 'Item', 'Debit', 'Credit'])
+    u = (username or "").strip().lower()
+    if is_admin_user(u):
+        return df.copy()
+    sender_col = None
+    for col in df.columns:
+        if str(col).strip().lower() in ["sender", "user", "username", "owner"]:
+            sender_col = col
+            break
+    if sender_col:
+        u_prefix = u.split("@", 1)[0]
+        matched = df[df[sender_col].astype(str).str.strip().str.lower().isin([u, u_prefix])].copy()
+        return matched
+    return df.copy()
 
 def send_whatsapp_auto(msg):
     try:
@@ -665,7 +684,7 @@ def parse_mixed_dates(date_series):
     return pd.Series(parsed)
 
 @st.cache_data(ttl=5)
-def load_data(active_csv_url="", sheet_enabled=True, cache_buster=0):
+def load_data(active_csv_url="", sheet_enabled=True, current_user="", cache_buster=0):
     if not sheet_enabled:
         return pd.DataFrame(columns=['Date', 'Item', 'Debit', 'Credit'])
     try:
@@ -678,12 +697,12 @@ def load_data(active_csv_url="", sheet_enabled=True, cache_buster=0):
         df['Date'] = parse_mixed_dates(df['Date'])
         df['Debit'] = pd.to_numeric(df['Debit'], errors='coerce').fillna(0)
         df['Credit'] = pd.to_numeric(df['Credit'], errors='coerce').fillna(0)
-        return df
+        return filter_df_by_user(df, current_user)
     except Exception:
         return pd.DataFrame(columns=['Date', 'Item', 'Debit', 'Credit'])
 
 @st.cache_data(ttl=5)
-def load_debts_data(active_csv_url="", sheet_enabled=True, cache_buster=0):
+def load_debts_data(active_csv_url="", sheet_enabled=True, current_user="", cache_buster=0):
     if not sheet_enabled:
         return pd.DataFrame(columns=['ID', 'Name', 'Type', 'Amount', 'Date', 'Status', 'Sender'])
     try:
@@ -694,7 +713,7 @@ def load_debts_data(active_csv_url="", sheet_enabled=True, cache_buster=0):
         df = pd.read_csv(f"{target_csv}{sep}r={random.randint(1,999999)}_{cache_buster}")
         df.columns = df.columns.str.strip()
         df['Amount'] = pd.to_numeric(df['Amount'], errors='coerce').fillna(0)
-        return df
+        return filter_df_by_user(df, current_user)
     except Exception:
         return pd.DataFrame(columns=['ID', 'Name', 'Type', 'Amount', 'Date', 'Status', 'Sender'])
 
@@ -732,7 +751,8 @@ def create_pdf(df):
 
 def add_new_entry(item, amount, category="Others", type="Debit", entry_date=None):
     try:
-        if not get_user_flags(st.session_state.get("user", "")).get("sheet_enabled", True):
+        curr_u = st.session_state.get("user", "")
+        if not get_user_flags(curr_u).get("sheet_enabled", True):
             return False, "Sheet access is currently turned off by Admin for this user."
         target_url = get_active_web_app_url()
         eng_item = translate_to_english_label(item, "Expense")
@@ -743,19 +763,21 @@ def add_new_entry(item, amount, category="Others", type="Debit", entry_date=None
             "amount": amount,
             "category": eng_cat,
             "type": type,
-            "date": eng_date
+            "date": eng_date,
+            "sender": curr_u
         }
         if target_url:
             requests.post(target_url, json=payload, timeout=10)
             refresh_user_sheet_cache()
-        send_whatsapp_auto(f"✅ *AI Entry Added*\n📝 Item: {eng_item}\n💰 Amt: ₹{amount}\n📅 Date: {eng_date}")
+        send_whatsapp_auto(f"✅ *AI Entry Added*\n👤 User: {curr_u}\n📝 Item: {eng_item}\n💰 Amt: ₹{amount}\n📅 Date: {eng_date}")
         return True, f"Entry saved to sheet: {eng_item} - ₹{amount} ({type})"
     except Exception as e:
         return False, f"Failed to save to sheet: {str(e)}"
 
 def add_debt_via_ai(name, type, amount, date=None):
     try:
-        if not get_user_flags(st.session_state.get("user", "")).get("sheet_enabled", True):
+        curr_u = st.session_state.get("user", "")
+        if not get_user_flags(curr_u).get("sheet_enabled", True):
             return False, "Sheet access is currently turned off by Admin for this user."
         target_url = get_active_web_app_url()
         eng_name = translate_to_english_label(name, "Person")
@@ -766,7 +788,8 @@ def add_debt_via_ai(name, type, amount, date=None):
             "name": eng_name,
             "type": eng_type,
             "amount": amount,
-            "date": eng_date_str
+            "date": eng_date_str,
+            "sender": curr_u
         }
         if target_url:
             requests.post(target_url, json=payload, timeout=10)
@@ -914,7 +937,7 @@ else:
 
     user_profile = db_get_user(st.session_state.user) or {}
     active_csv = get_active_csv_url()
-    df = load_data(active_csv, sheet_enabled=user_flags["sheet_enabled"])
+    df = load_data(active_csv, sheet_enabled=user_flags["sheet_enabled"], current_user=st.session_state.user)
     t_in, t_out = (df['Credit'].sum(), df['Debit'].sum()) if not df.empty else (0.0, 0.0)
     bal = t_in - t_out
 
@@ -950,17 +973,18 @@ else:
                 ADMIN_STORE["user_flags"][target_u]["ai_enabled"] = ai_val
                 ADMIN_STORE["user_flags"][target_u]["sheet_enabled"] = sh_val
 
-    with st.sidebar.expander("🔗 Link Sheet (One-Time)"):
+    with st.sidebar.expander("🔗 Link Sheet (Optional Override)"):
         has_locked_links = (
             user_profile.get("links_locked") == 1
             or bool((user_profile.get("sheet_url") or "").strip())
             or bool((user_profile.get("csv_url") or "").strip())
         )
         if has_locked_links:
-            st.info("🔒 Sheet links are already submitted and permanently locked.")
+            st.info("🔒 Custom sheet links are locked (using main shared sheet by default).")
         else:
-            sb_sheet = st.text_input("Sheet Web App Link", key="sb_sheet_url", placeholder="https://script.google.com/macros/s/.../exec").strip()
-            sb_csv = st.text_input("Sheet CSV Link", key="sb_csv_url", placeholder="https://docs.google.com/spreadsheets/d/.../export?format=csv").strip()
+            st.caption("Optional: Leave blank to use the main shared sheet automatically.")
+            sb_sheet = st.text_input("Custom Sheet Web App Link", key="sb_sheet_url", placeholder="https://script.google.com/macros/s/.../exec").strip()
+            sb_csv = st.text_input("Custom Sheet CSV Link", key="sb_csv_url", placeholder="https://docs.google.com/spreadsheets/d/.../export?format=csv").strip()
             if st.button("SUBMIT LINK ONCE 🔒", key="btn_sb_link_once"):
                 ok_l, msg_l = db_bind_links_once(st.session_state.user, sb_sheet, sb_csv)
                 if ok_l:
@@ -1044,12 +1068,13 @@ else:
                                 "amount": am,
                                 "category": cat,
                                 "type": ty,
-                                "date": eng_dt
+                                "date": eng_dt,
+                                "sender": st.session_state.user
                             }
                             if target_url:
                                 requests.post(target_url, json=payload, timeout=10)
                                 refresh_user_sheet_cache()
-                            send_whatsapp_auto(f"✅ *Expense Entry*\n📝 {eng_it}\n💰 ₹{am}\n📅 {eng_dt}")
+                            send_whatsapp_auto(f"✅ *Expense Entry*\n👤 User: {st.session_state.user}\n📝 {eng_it}\n💰 ₹{am}\n📅 {eng_dt}")
 
                             st.session_state.entry_saved_flag = True
                             st.success("Saved! ✅")
@@ -1215,7 +1240,7 @@ else:
     # --- DEBT TRACKER ---
     elif page == "🤝 Debt Tracker":
         st.title("🤝 Debt Tracker")
-        df_debts = load_debts_data(active_csv, sheet_enabled=user_flags["sheet_enabled"])
+        df_debts = load_debts_data(active_csv, sheet_enabled=user_flags["sheet_enabled"], current_user=st.session_state.user)
 
         tab1, tab2, tab3 = st.tabs(["📋 View All Debts", "➕ Add New Debt", "⚙️ Settlement History"])
 
@@ -1285,7 +1310,8 @@ else:
                                 "name": eng_d_name,
                                 "type": d_type,
                                 "amount": d_amount,
-                                "date": eng_d_date
+                                "date": eng_d_date,
+                                "sender": st.session_state.user
                             }
                             if target_url:
                                 requests.post(target_url, json=payload, timeout=10)
@@ -1350,7 +1376,7 @@ else:
                         st.session_state.buddy_messages.append({"role": "assistant", "content": err_msg})
                         with st.chat_message("assistant"): st.markdown(err_msg)
 
-    # --- AI CHAT (Zero 'Type' KeyError + Full App Context + Daily Math + Clear Voice + Single Confirmation + Safety) ---
+    # --- AI CHAT ---
     elif page == "🤖 AI Chat":
         st.title("🤖 AI Agent & Assistant")
 
@@ -1475,7 +1501,7 @@ else:
                 else:
                     with st.spinner("Processing..."):
                         try:
-                            df_debts_ctx = load_debts_data(active_csv, sheet_enabled=user_flags["sheet_enabled"])
+                            df_debts_ctx = load_debts_data(active_csv, sheet_enabled=user_flags["sheet_enabled"], current_user=st.session_state.user)
                             full_ctx = build_full_financial_context(df, df_debts_ctx)
                             client = Groq(api_key=GROQ_API_KEY)
 
