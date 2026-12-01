@@ -85,6 +85,7 @@ def parse_mixed_dates(date_series):
     parsed = []
     for val in date_series:
         dt = pd.to_datetime(str(val).strip(), errors='coerce')
+        # സമയം നഷ്ടപ്പെടാതിരിക്കാൻ dt.replace ഉപയോഗിക്കുന്നു
         if not pd.isna(dt) and dt.year == 2026 and dt.month < 4: 
             dt = dt.replace(year=2026)
         if pd.isna(dt): 
@@ -138,7 +139,9 @@ GROQ_API_KEY = st.secrets.get("GROQ_API_KEY", "")
 
 def add_new_entry(item, amount, category="Others", type="Debit", entry_date=None):
     try:
-        if not entry_date: entry_date = datetime.now(GST).strftime("%Y-%m-%d %H:%M:%S")
+        # GST സമയം ഉപയോഗിക്കുന്നു
+        if not entry_date: 
+            entry_date = datetime.now(GST).strftime("%Y-%m-%d %H:%M:%S")
         
         payload = {
             "item": item,
@@ -162,6 +165,7 @@ def add_multiple_entries(entries_list):
             amount = entry.get('amount', 0)
             category = entry.get('category', 'Others')
             entry_type = entry.get('type', 'Debit')
+            # GST സമയം ഉപയോഗിക്കുന്നു
             entry_date = entry.get('date', datetime.now(GST).strftime('%Y-%m-%d %H:%M:%S'))
 
             payload = {
@@ -194,7 +198,7 @@ tools = [
                     "amount": {"type": "number"},
                     "category": {"type": "string", "description": "Food, Shop, Fish, Travel, Rent, Others"},
                     "type": {"type": "string", "enum": ["Debit", "Credit"]},
-                    "date": {"type": "string", "description": "YYYY-MM-DD format. Calculate based on today."}
+                    "date": {"type": "string", "description": "YYYY-MM-DD HH:MM:SS format. Calculate based on today."}
                 },
                 "required": ["item", "amount"]
             }
@@ -217,7 +221,7 @@ tools = [
                                 "amount": {"type": "number"},
                                 "category": {"type": "string", "description": "Food, Shop, Fish, Travel, Rent, Others"},
                                 "type": {"type": "string", "enum": ["Debit", "Credit"]},
-                                "date": {"type": "string", "description": "YYYY-MM-DD format."}
+                                "date": {"type": "string", "description": "YYYY-MM-DD HH:MM:SS format."}
                             },
                             "required": ["item", "amount"]
                         }
@@ -394,7 +398,7 @@ else:
             with st.spinner("ആലോചിക്കുന്നു..."):
                 try:
                     client = Groq(api_key=GROQ_API_KEY)
-                    system_prompt = "You are a helpful personal AI assistant for a 51-year-old Malayali. Answer their questions in Malayalam in a friendly way. You can help with daily life, cooking, general knowledge, and motivation."
+                    system_prompt = "You are a helpful personal AI assistant for a 51-year-old Malayali living in Dubai. Answer their questions in Malayalam in a friendly way. You can help with daily life, cooking, general knowledge, and motivation."
                     
                     messages = [{"role": "system", "content": system_prompt}] + [{"role": m["role"], "content": m["content"]} for m in st.session_state.buddy_messages[-4:]]
                     
