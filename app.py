@@ -5,21 +5,26 @@ from datetime import datetime
 import yfinance as yf
 import urllib.parse
 import os
+import json
+import re
+from groq import Groq
 from streamlit_autorefresh import st_autorefresh
 
 # --- 1. CONFIG & SETTINGS ---
 WA_PHONE = "971551347989"
 WA_API_KEY = "7463030"
 
+# 🆕 Groq API Key (Streamlit Secrets-ൽ നിന്ന് എടുക്കുന്നു)
+GROQ_API_KEY = st.secrets.get("GROQ_API_KEY", "")
+TEXT_GROQ_MODEL = "openai/gpt-oss-120b"
+
 USERS = {"faisal": "faisal147", "shabana": "shabana123", "admin": "paichi786"}
 
-st.set_page_config(page_title="PAICHI GOLD TRADING v8.0", layout="wide")
-# 60 സെക്കൻഡിൽ പേജ് ഓട്ടോ റിഫ്രഷ് ചെയ്യും
+st.set_page_config(page_title="PAICHI GOLD TRADING v9.0", layout="wide")
 st_autorefresh(interval=60000, key="auto_refresh")
 
 # --- 2. 💾 PERMANENT FILE MEMORY FUNCTION ---
 def get_stored_signal(asset_name):
-    """ഫയലിൽ സൂക്ഷിച്ചിരിക്കുന്ന പഴയ സിഗ്നൽ എടുക്കുന്നു"""
     filename = f"sig_{asset_name.replace(' ', '_')}.txt"
     if os.path.exists(filename):
         with open(filename, "r") as f:
@@ -27,7 +32,6 @@ def get_stored_signal(asset_name):
     return ""
 
 def save_signal_to_file(asset_name, signal_text):
-    """പുതിയ സിഗ്നൽ ഫയലിലേക്ക് സേവ് ചെയ്യുന്നു"""
     filename = f"sig_{asset_name.replace(' ', '_')}.txt"
     with open(filename, "w") as f:
         f.write(signal_text)
@@ -56,7 +60,42 @@ def send_callmebot_whatsapp(message_text):
     except:
         return False
 
-# --- 5. 📈 TRIPLE ADVISOR ENGINE ---
+# --- 5. 📈 AI TRADING ADVISOR ENGINE (NEW) ---
+def get_ai_trading_signal(asset_name, last_price, rsi, pivot, prev_close):
+    """
+    AI-യെ വിളിച്ച് സിഗ്നൽ എടുക്കുന്നു. AI ലഭ്യമല്ലെങ്കിൽ പഴയ രീതിയിലേക്ക് മാറും.
+    """
+    if not GROQ_API_KEY:
+        return None # AI ഇല്ലെങ്കിൽ പഴയ രീതി ഉപയോഗിക്കും
+
+    prompt = f"""
+    You are an expert AI Stock Market Agent. Analyze the following data for {asset_name}:
+    - Current Price: {last_price:.2f}
+    - Previous Close: {prev_close:.2f}
+    - Pivot Point: {pivot:.2f}
+    - RSI (14): {rsi:.2f}
+
+    Based on this data, decide whether to BUY, SELL, or WAIT.
+    Return ONLY a valid JSON object in this exact format (no markdown):
+    {{"signal": "BUY", "reason": "Short reason in Malayalam (max 10 words)"}}
+    """
+    
+    try:
+        client = Groq(api_key=GROQ_API_KEY)
+        resp = client.chat.completions.create(
+            model=TEXT_GROQ_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=100
+        )
+        raw_out = resp.choices[0].message.content.strip()
+        json_match = re.search(r"\{.*\}", raw_out, re.DOTALL)
+        if json_match:
+            parsed = json.loads(json_match.group(0))
+            return parsed # {"signal": "BUY", "reason": "..."}
+    except Exception as e:
+        print(f"AI Error: {e}")
+        return None
+
 def get_triple_advisor():
     try:
         symbols = {"Nifty 50": "^NSEI", "Bank Nifty": "^NSEBANK", "Crude Fut": "CL=F"}
@@ -64,24 +103,44 @@ def get_triple_advisor():
         for name, sym in symbols.items():
             df = yf.Ticker(sym).history(period="5d", interval="5m")
             if df.empty: continue
+            
             last_p = df['Close'].iloc[-1]
+            prev_close = df['Close'].iloc[-2]
             h, l, c = df['High'].iloc[-2], df['Low'].iloc[-2], df['Close'].iloc[-2]
             pivot = (h + l + c) / 3
+            
             delta = df['Close'].diff()
             gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
             loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
             rsi = 100 - (100 / (1 + (gain / loss).iloc[-1]))
             
-            if last_p > pivot and rsi > 55: signal, color, icon = "🚀 BUY", "#00FF00", "🟢"
-            elif last_p < pivot and rsi < 45: signal, color, icon = "📉 SELL", "#FF3131", "🔴"
-            else: signal, color, icon = "⚖️ WAIT", "#FFFF00", "🟡"
+            # 🆕 AI-യെ വിളിക്കുന്നു
+            ai_decision = get_ai_trading_signal(name, last_p, rsi, pivot, prev_close)
+            
+            if ai_decision:
+                signal = ai_decision.get("signal", "WAIT")
+                reason = ai_decision.get("reason", "AI analyzed.")
+            else:
+                # AI ഇല്ലെങ്കിൽ പഴയ രീതി (Fallback)
+                reason = "Rule-based analysis."
+                if last_p > pivot and rsi > 55: signal = "BUY"
+                elif last_p < pivot and rsi < 45: signal = "SELL"
+                else: signal = "WAIT"
+            
+            if signal == "BUY": color, icon = "#00FF00", "🚀"
+            elif signal == "SELL": color, icon = "#FF3131", "📉"
+            else: color, icon = "#FFFF00", "⚖️"
             
             if name == "Crude Fut": 
                 last_p = last_p * 83.5 * 1.15
                 
-            results.append({"name": name, "price": last_p, "signal": signal, "rsi": rsi, "color": color, "icon": icon})
+            results.append({
+                "name": name, "price": last_p, "signal": signal, 
+                "reason": reason, "rsi": rsi, "color": color, "icon": icon
+            })
         return results
-    except:
+    except Exception as e:
+        print(f"Data Error: {e}")
         return None
 
 # --- 6. MAIN APP ---
@@ -100,8 +159,8 @@ else:
     curr_user = st.session_state.user
     
     st.markdown(f'''<div class="terminal-banner">
-        <span style="font-size:24px; color: #FFD700; font-weight:bold;">🚀 PAICHI AUTOMATIC TRADING TERMINAL v8.5</span><br>
-        <span style="font-size:14px; color:#E0B0FF;">Welcome, {curr_user.capitalize()} | 🤖 Hard-Drive Auto-Alerts Enabled</span>
+        <span style="font-size:24px; color: #FFD700; font-weight:bold;">🚀 PAICHI AI TRADING TERMINAL v9.0</span><br>
+        <span style="font-size:14px; color:#E0B0FF;">Welcome, {curr_user.capitalize()} | 🤖 AI Engine Auto-Alerts Enabled</span>
     </div>''', unsafe_allow_html=True)
 
     if st.sidebar.button("Logout"): 
@@ -115,29 +174,25 @@ else:
         for m in markets:
             asset_name = m["name"]
             current_signal = m["signal"]
-            
-            # ഫയലിൽ നിന്നും പഴയ സിഗ്നൽ എടുക്കുന്നു
             paya_signal = get_stored_signal(asset_name)
             
-            # പഴയ സിഗ്നലും പുതിയ സിഗ്നലും മാറിയാൽ മാത്രം വാട്സാപ്പ് അയക്കും
             if paya_signal != current_signal:
                 now_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
                 auto_msg = (
-                    f"{m['icon']} *AUTOMATIC SIGNAL ALERT* {m['icon']}\n\n"
+                    f"{m['icon']} *AI SIGNAL ALERT* {m['icon']}\n\n"
                     f"📦 *Asset:* {asset_name}\n"
-                    f"🚦 *New Signal:* {current_signal}\n"
+                    f"🚦 *Signal:* {current_signal}\n"
                     f"💰 *Price:* ₹{m['price']:,.2f}\n"
                     f"📊 *RSI:* {m['rsi']:.2f}\n"
+                    f"🧠 *AI Reason:* {m['reason']}\n" # 🆕 AI ന്റെ കാരണം
                     f"⏰ *Time:* {now_time}\n\n"
-                    f"🤖 _Paichi Engine Auto-Notification_"
+                    f"🤖 _Paichi AI Engine_"
                 )
-                # CallMeBot വഴി അയക്കുന്നു
                 send_callmebot_whatsapp(auto_msg)
-                # പുതിയ സിഗ്നൽ ഫയലിലേക്ക് മാറ്റിയെഴുതുന്നു
                 save_signal_to_file(asset_name, current_signal)
 
     # --- LIVE DISPLAY ---
-    st.subheader("Live Market Signals (Auto-Updates Every 60s)")
+    st.subheader("Live AI Market Signals (Auto-Updates Every 60s)")
     if markets:
         cols = st.columns(3)
         for i, m in enumerate(markets):
@@ -146,19 +201,8 @@ else:
                     <h2 style="color:#E0B0FF !important;">{m["name"]}</h2>
                     <h1 style="color:{m["color"]} !important; font-size:48px;">{m["signal"]}</h1>
                     <h1 style="color:#FFD700 !important; font-size:38px;">₹{m["price"]:,.2f}</h1>
-                    <span style="color:#aaa; font-size:14px;">RSI (14): {m["rsi"]:.2f}</span>
+                    <span style="color:#aaa; font-size:14px;">RSI: {m["rsi"]:.2f}</span><br>
+                    <span style="color:#FFD700; font-size:13px; font-style:italic;">🧠 {m["reason"]}</span>
                 </div>""", unsafe_allow_html=True)
     else:
-        st.warning("Fetching Market Data...")
-
-    st.write("---")
-    st.subheader("Manual Backup Controls")
-    if markets:
-        selected_market = st.selectbox("Select Asset for Manual Alert", [m["name"] for m in markets])
-        market_data = next(item for item in markets if item["name"] == selected_market)
-        
-        if st.button(f"🚀 Force Send {market_data['name']} Signal"):
-            now_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-            wa_msg = f"{market_data['icon']} *MANUAL SIGNAL* {market_data['icon']}\n\nAsset: {market_data['name']}\nSignal: {market_data['signal']}\nPrice: ₹{market_data['price']:,.2f}\nTime: {now_time}"
-            if send_callmebot_whatsapp(wa_msg):
-                st.success("Manual Alert Sent! ✅")
+        st.warning("Fetching AI Market Data...")
