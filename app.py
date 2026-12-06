@@ -430,12 +430,9 @@ def get_ai_mistake_review(trades_df: pd.DataFrame) -> str:
         return f"AI റിവ്യൂ എടുക്കാൻ കഴിഞ്ഞില്ല: {e}"
 
 
-# --- 7. OPTION CHAIN ANALYSIS (NEW) ---
+# --- 7. OPTION CHAIN ANALYSIS ---
 @st.cache_data(ttl=60)
 def get_option_chain_data(symbol="NIFTY", spot_price=20000):
-    """
-    NSE ഡാറ്റ ലഭ്യമല്ലെങ്കിൽ, സ്പോട്ട് പ്രൈസിന് ചുറ്റുമുള്ള സ്ട്രൈക്കുകൾ സിമുലേറ്റ് ചെയ്യുന്നു.
-    """
     try:
         url = f"https://www.nseindia.com/api/option-chain-indices?symbol={symbol}"
         headers = {
@@ -648,4 +645,8 @@ else:
         "India VIX": "^INDIAVIX",
     }
 
-    markets = get_market_
+    markets = get_market_advisor(symbols_map)
+
+    if markets:
+        lead_m = markets[0]
+        sess_info = get
