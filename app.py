@@ -1,8 +1,10 @@
 import json
+import math
 import os
 import re
+import sqlite3
 import urllib.parse
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -13,11 +15,13 @@ from groq import Groq
 from streamlit_autorefresh import st_autorefresh
 
 # --- 1. CONFIG & SETTINGS ---
-st.set_page_config(page_title="PAICHI AI TRADING v11.0", layout="wide")
+st.set_page_config(page_title="PAICHI AI TRADING v12.0", layout="wide")
 st_autorefresh(interval=60000, key="auto_refresh")
 
 GST = timezone(timedelta(hours=4))
 IST = timezone(timedelta(hours=5, minutes=30))
+DB_FILE = "paichi_terminal_v12.db"
+NIFTY_LOT_SIZE = 75
 
 WA_PHONE = st.secrets.get("WA_PHONE", "971551347989")
 WA_API_KEY = st.secrets.get("WA_API_KEY", "7463030")
@@ -30,7 +34,75 @@ USERS = st.secrets.get("TERMINAL_USERS", {
     "admin": "paichi786",
 })
 
-# --- 2. PERMANENT FILE MEMORY & DAILY KILL SWITCH ---
+
+# --- 2. DATABASE & PERMANENT MEMORY ---
+def init_db():
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS journal_trades (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            trade_date TEXT NOT NULL,
+            user_name TEXT NOT NULL,
+            asset TEXT NOT NULL,
+            setup_model TEXT DEFAULT 'Manual / AI Setup',
+            option_bias TEXT DEFAULT 'CE',
+            entry_price REAL NOT NULL,
+            sl_price REAL DEFAULT 0,
+            target_price REAL DEFAULT 0,
+            qty INTEGER DEFAULT 75,
+            exit_price REAL,
+            pnl REAL DEFAULT 0,
+            followed_rules TEXT DEFAULT 'YES',
+            status TEXT DEFAULT 'OPEN',
+            notes TEXT DEFAULT ''
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+
+def add_journal_trade(user_name, asset, setup_model, option_bias, entry_price, sl_price, target_price, qty, followed_rules, notes):
+    today_ist = datetime.now(IST).strftime("%Y-%m-%d")
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("""
+        INSERT INTO journal_trades (
+            trade_date, user_name, asset, setup_model, option_bias,
+            entry_price, sl_price, target_price, qty, followed_rules, status, notes
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?)
+    """, (today_ist, user_name, asset, setup_model, option_bias, entry_price, sl_price, target_price, qty, followed_rules, notes))
+    conn.commit()
+    conn.close()
+
+
+def close_journal_trade(trade_id: int, exit_price: float) -> float:
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("SELECT entry_price, qty FROM journal_trades WHERE id = ?", (trade_id,))
+    row = cur.fetchone()
+    if not row:
+        conn.close()
+        return 0.0
+    entry_p, qty = float(row[0]), int(row[1])
+    pnl = (exit_price - entry_p) * qty
+    cur.execute("""
+        UPDATE journal_trades
+        SET exit_price = ?, pnl = ?, status = 'CLOSED'
+        WHERE id = ?
+    """, (exit_price, pnl, trade_id))
+    conn.commit()
+    conn.close()
+    return pnl
+
+
+def get_journal_df() -> pd.DataFrame:
+    conn = sqlite3.connect(DB_FILE)
+    df = pd.read_sql_query("SELECT * FROM journal_trades ORDER BY id DESC", conn)
+    conn.close()
+    return df
+
+
 def get_stored_signal(asset_name: str) -> str:
     filename = f"sig_{asset_name.replace(' ', '_')}.txt"
     if os.path.exists(filename):
@@ -60,7 +132,36 @@ def set_kill_switch(active: bool):
         os.remove(fname)
 
 
-# --- 3. PREMIUM FINTECH DESIGN ---
+# --- 3. SESSION & VOLATILITY FILTER ---
+def get_market_session_status(now_ist: datetime, atr_val: float, spot_price: float) -> dict:
+    t = now_ist.time()
+    weekday = now_ist.weekday()  # 0=Mon .. 6=Sun
+    atr_pct = (atr_val / spot_price * 100) if spot_price > 0 else 0.0
+
+    if weekday >= 5:
+        status = "Weekend / Market Closed"
+        banner_type = "info"
+        msg = "ഇന്ന് വീക്കെൻഡ് (ശനി/ഞായർ) ആയതിനാൽ മാർക്കറ്റ് അവധിയാണ്. അവസാന ഡാറ്റ വെച്ച് പഠനവും പ്രാക്ടീസും നടത്താം."
+    elif time(9, 15) <= t <= time(9, 30):
+        status = "Opening Volatility (9:15 - 9:30 AM)"
+        banner_type = "warning"
+        msg = "⚠️ ഓപ്പണിംഗ് വോളാറ്റിലിറ്റി സമയം: ആദ്യ 15 മിനിറ്റിൽ സ്പൈക്കുകൾ വരാം. കാൻഡിൽ ക്ലോസിംഗ് കാത്തിരിക്കുക."
+    elif time(9, 30) < t <= time(15, 30):
+        status = "Active Market Session"
+        banner_type = "success"
+        msg = "✅ മാർക്കറ്റ് സെഷൻ സജീവം: ലെവലുകളും Stop-Loss അച്ചടക്കവും കർശനമായി പാലിക്കുക."
+    else:
+        status = "After-Hours / Post-Market"
+        banner_type = "info"
+        msg = "🕒 മാർക്കറ്റ് സമയത്തിന് പുറത്താണ്. ഇന്നത്തെ ട്രേഡുകൾ ജേണലിൽ പരിശോധിച്ച് AI Mistake Reviewer ഉപയോഗിക്കാം."
+
+    if atr_pct >= 0.25 and weekday < 5:
+        msg += f" | 🔥 High Intraday ATR ({atr_val:.1f} pts / {atr_pct:.2f}%)"
+
+    return {"status": status, "banner_type": banner_type, "message": msg}
+
+
+# --- 4. PREMIUM FINTECH DESIGN ---
 st.markdown("""
     <style>
     @import url('https://fonts.googleapis.com/css2?family=Poppins:wght@400;600;700;800&display=swap');
@@ -84,7 +185,7 @@ st.markdown("""
         border-radius: 18px;
         border: 1px solid rgba(255, 215, 0, 0.3);
         border-left: 8px solid #FFD700;
-        margin-bottom: 20px;
+        margin-bottom: 18px;
         text-align: center;
     }
     .signal-card {
@@ -114,9 +215,11 @@ if "auth" not in st.session_state:
     st.session_state.auth = False
 if "user" not in st.session_state:
     st.session_state.user = ""
+if "last_entry_plan" not in st.session_state:
+    st.session_state.last_entry_plan = None
 
 
-# --- 4. WHATSAPP ENGINE ---
+# --- 5. WHATSAPP & INDICATOR ENGINES ---
 def send_callmebot_whatsapp(message_text: str) -> bool:
     if not WA_PHONE or not WA_API_KEY:
         return False
@@ -131,7 +234,6 @@ def send_callmebot_whatsapp(message_text: str) -> bool:
         return False
 
 
-# --- 5. TECHNICAL INDICATORS ENGINE ---
 def calculate_extra_indicators(df: pd.DataFrame) -> dict:
     data = df.copy()
     data["EMA9"] = data["Close"].ewm(span=9, adjust=False).mean()
@@ -160,7 +262,14 @@ def calculate_extra_indicators(df: pd.DataFrame) -> dict:
     }
 
 
-# --- 6. AI SIGNAL & ENTRY AGENT ENGINE ---
+def extract_first_number(text_val, fallback: float) -> float:
+    if isinstance(text_val, (int, float)):
+        return float(text_val)
+    match = re.search(r"\d+(?:\.\d+)?", str(text_val).replace(",", ""))
+    return float(match.group(0)) if match else float(fallback)
+
+
+# --- 6. AI SIGNAL, ENTRY PLAN & MISTAKE REVIEWER ---
 def get_ai_trading_signal(asset_name, last_price, rsi, pivot, s1, r1, prev_close, ind):
     if not GROQ_API_KEY:
         return None
@@ -213,7 +322,7 @@ def get_ai_entry_plan(
             return {
                 "model": "Support Bounce / Bullish Continuation",
                 "option_bias": "CE",
-                "entry": f"{max(user_sup, spot_price - atr_buf * 0.4):.1f} - {spot_price:.1f}",
+                "entry": f"{spot_price:.1f}",
                 "sl": f"{spot_price - atr_buf:.1f}",
                 "target": f"{user_res:.1f}",
                 "checklist": "കാൻഡിൽ ക്ലോസിംഗ് കൺഫർമേഷൻ ഇല്ലാതെ എൻട്രി എടുക്കരുത്; 1-ട്രേഡ് നിയമം പാലിക്കുക.",
@@ -222,7 +331,7 @@ def get_ai_entry_plan(
             return {
                 "model": "Resistance Rejection / Bearish Breakdown",
                 "option_bias": "PE",
-                "entry": f"{spot_price:.1f} - {min(user_res, spot_price + atr_buf * 0.4):.1f}",
+                "entry": f"{spot_price:.1f}",
                 "sl": f"{spot_price + atr_buf:.1f}",
                 "target": f"{user_sup:.1f}",
                 "checklist": "റെസിസ്റ്റൻസ് റിജക്ഷൻ ഉറപ്പാക്കിയ ശേഷം മാത്രം പരിഗണിക്കുക; SL കർശനമായി പാലിക്കുക.",
@@ -230,7 +339,7 @@ def get_ai_entry_plan(
         return {
             "model": "No-Trade / Sideways Range Wait",
             "option_bias": "WAIT",
-            "entry": f"Wait near Support {user_sup:.1f} or Resistance {user_res:.1f}",
+            "entry": f"{spot_price:.1f}",
             "sl": f"{user_sup - atr_buf:.1f}",
             "target": f"{user_res:.1f}",
             "checklist": "സൈഡ്‌വേസ് റേഞ്ചിൽ തിടുക്കപ്പെട്ട് ട്രേഡ് എടുക്കരുത്; വ്യക്തമായ ബ്രേക്ക്/ബൗൺസ് കാത്തിരിക്കുക.",
@@ -248,7 +357,7 @@ def get_ai_entry_plan(
     Suggest:
     1) Setup model name
     2) Option bias ("CE", "PE", or "WAIT")
-    3) Entry zone/level
+    3) Entry level/zone
     4) Stop-Loss level & Target level
     5) Short Malayalam study checklist (max 15 words)
 
@@ -273,11 +382,50 @@ def get_ai_entry_plan(
     return {
         "model": "AI Fallback - Range Watch",
         "option_bias": "WAIT",
-        "entry": f"{user_sup:.1f} / {user_res:.1f}",
+        "entry": f"{spot_price:.1f}",
         "sl": f"{user_sup - ind['atr']:.1f}",
         "target": f"{user_res:.1f}",
         "checklist": "ലെവലുകൾ കൃത്യമായി പരിശോധിച്ച് 1-ട്രേഡ് അച്ചടക്കം പാലിക്കുക.",
     }
+
+
+def get_ai_mistake_review(trades_df: pd.DataFrame) -> str:
+    if trades_df.empty:
+        return "ഇതുവരെ ജേണലിൽ ട്രേഡുകളൊന്നുമില്ല. കുറച്ച് വെർച്വൽ ട്രേഡുകൾ രേഖപ്പെടുത്തിയ ശേഷം AI റിവ്യൂ നോക്കാം."
+
+    sample_rows = trades_df.head(10)[
+        ["trade_date", "asset", "setup_model", "option_bias", "entry_price", "sl_price", "target_price", "exit_price", "pnl", "followed_rules", "status", "notes"]
+    ].to_dict(orient="records")
+
+    if not GROQ_API_KEY:
+        wins = int((trades_df["pnl"] > 0).sum())
+        rule_yes = int((trades_df["followed_rules"] == "YES").sum())
+        return (
+            f"* **നല്ല കാര്യം:** {rule_yes} ട്രേഡുകളിൽ നിയമങ്ങൾ പാലിച്ചു; വിജയിച്ച ട്രേഡുകൾ: {wins}.\n"
+            f"* **ശ്രദ്ധിക്കേണ്ടത്:** ഓരോ ട്രേഡിനും കൃത്യമായ Stop-Loss നിശ്ചയിച്ച് 1-ട്രേഡ് നിയമം തുടരുക."
+        )
+
+    prompt = f"""
+    You are a strict, supportive trading coach reviewing virtual study trades in Malayalam.
+    Recent trades data: {json.dumps(sample_rows, default=str)}
+
+    Write a concise review in simple Malayalam with 3 bullet points:
+    1) What went well / discipline strength
+    2) Main mistake or risk to improve
+    3) One concrete rule for the next session
+    Keep it practical and under 120 words. No financial advice disclaimer needed in body.
+    """
+    try:
+        client = Groq(api_key=GROQ_API_KEY)
+        resp = client.chat.completions.create(
+            model=TEXT_GROQ_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=260,
+            temperature=0.3,
+        )
+        return (resp.choices[0].message.content or "").strip()
+    except Exception as e:
+        return f"AI റിവ്യൂ എടുക്കാൻ കഴിഞ്ഞില്ല: {e}"
 
 
 @st.cache_data(ttl=55)
@@ -360,8 +508,10 @@ def get_market_advisor(selected_symbols: dict) -> list:
 
 
 # --- 7. MAIN APP ---
+init_db()
+
 if not st.session_state.auth:
-    st.markdown('<div style="text-align:center; padding-top:50px;"><h1>🔐 PAICHI AI TRADING TERMINAL</h1></div>', unsafe_allow_html=True)
+    st.markdown('<div style="text-align:center; padding-top:50px;"><h1>🔐 PAICHI AI TRADING TERMINAL v12.0</h1></div>', unsafe_allow_html=True)
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
         u = st.text_input("Username").strip().lower()
@@ -375,12 +525,14 @@ if not st.session_state.auth:
                 st.error("Access Denied!")
 else:
     curr_user = st.session_state.user
-    ist_now = datetime.now(IST).strftime("%d %b %Y | %I:%M:%S %p IST")
-    gst_now = datetime.now(GST).strftime("%I:%M %p GST")
+    now_ist = datetime.now(IST)
+    now_gst = datetime.now(GST)
+    ist_now = now_ist.strftime("%d %b %Y | %I:%M:%S %p IST")
+    gst_now = now_gst.strftime("%I:%M %p GST")
 
     st.markdown(f"""
         <div class="terminal-banner">
-            <span style="font-size:24px; color:#FFD700; font-weight:800;">🚀 PAICHI AI TRADING TERMINAL v11.0</span><br>
+            <span style="font-size:24px; color:#FFD700; font-weight:800;">🚀 PAICHI AI TRADING TERMINAL v12.0</span><br>
             <span style="font-size:13px; color:#E0B0FF;">Welcome, {curr_user.capitalize()} | 🕒 {ist_now} ({gst_now})</span>
         </div>
     """, unsafe_allow_html=True)
@@ -416,6 +568,16 @@ else:
     }
 
     markets = get_market_advisor(symbols_map)
+
+    if markets:
+        lead_m = markets[0]
+        sess_info = get_market_session_status(now_ist, lead_m["indicators"]["atr"], lead_m["price"])
+        if sess_info["banner_type"] == "warning":
+            st.warning(sess_info["message"])
+        elif sess_info["banner_type"] == "success":
+            st.success(sess_info["message"])
+        else:
+            st.info(sess_info["message"])
 
     # --- AUTOMATIC ALERT CHECKER ---
     if markets and auto_wa_alerts and not kill_locked:
@@ -469,14 +631,14 @@ else:
                     </div>
                 """, unsafe_allow_html=True)
 
-        # --- INTRADAY CHART WITH EMA & USER LEVELS ---
         st.markdown("---")
-        selected_chart_asset = st.selectbox("📈 Select Chart View", [m["name"] for m in markets])
+        selected_chart_asset = st.selectbox("📈 Select Chart & AI Agent Instrument", [m["name"] for m in markets])
         chosen = next((m for m in markets if m["name"] == selected_chart_asset), markets[0])
         chosen_ind = chosen["indicators"]
         hist_df = chosen["history"]
         time_col = "Datetime" if "Datetime" in hist_df.columns else hist_df.columns[0]
 
+        # --- AI SETUP & ENTRY AGENT ---
         st.subheader("🤖 AI Setup & Entry Agent (Manual Levels + Indicators)")
         m_col1, m_col2, m_col3 = st.columns(3)
         with m_col1:
@@ -488,7 +650,7 @@ else:
 
         if st.button("🧠 Generate AI Entry & Model Plan"):
             with st.spinner("Analyzing indicators, support/resistance & setup model..."):
-                plan = get_ai_entry_plan(
+                st.session_state.last_entry_plan = get_ai_entry_plan(
                     asset_name=chosen["name"],
                     spot_price=chosen["price"],
                     user_sup=float(user_sup),
@@ -498,16 +660,20 @@ else:
                     ind=chosen_ind,
                     trade_dir=trade_dir,
                 )
+
+        if st.session_state.last_entry_plan:
+            plan = st.session_state.last_entry_plan
             st.markdown(f"""
                 <div class="signal-card" style="text-align:left;">
                     <h3 style="color:#FFD700 !important;">🧠 AI Setup & Entry Plan ({chosen['name']})</h3>
-                    <p><b>Setup Model:</b> {plan.get('model', '-')} | <b>Bias:</b> {plan.get('option_bias', '-')}</p>
+                    <p><b>Setup Model:</b> {plan.get('model', '-')} | <b>Option Bias:</b> {plan.get('option_bias', '-')}</p>
                     <p><b>Practice Entry Zone:</b> <code>{plan.get('entry', '-')}</code></p>
                     <p><b>Stop-Loss (SL):</b> <code>{plan.get('sl', '-')}</code> | <b>Target:</b> <code>{plan.get('target', '-')}</code></p>
                     <p style="color:#E0B0FF;"><b>Study Checklist:</b> {plan.get('checklist', '-')}</p>
                 </div>
             """, unsafe_allow_html=True)
 
+        # --- CHART ---
         fig = go.Figure(data=[
             go.Candlestick(
                 x=hist_df[time_col],
@@ -531,9 +697,124 @@ else:
             title=f"{chosen['name']} 5-Min Chart (EMA 9/21 + Support/Resistance)",
             xaxis_rangeslider_visible=False,
             template="plotly_dark",
-            height=440,
+            height=420,
             margin=dict(l=10, r=10, t=40, b=10),
         )
         st.plotly_chart(fig, use_container_width=True)
+
+        # --- OPTION STRIKE & POSITION RISK CALCULATOR ---
+        st.markdown("---")
+        st.subheader("🧮 Option Strike & Risk Position Calculator (Study Tool)")
+        rc1, rc2, rc3, rc4 = st.columns(4)
+        with rc1:
+            cap_val = st.number_input("Virtual Capital (₹)", min_value=1000.0, value=100000.0, step=5000.0)
+        with rc2:
+            risk_pct = st.number_input("Max Risk per Trade (%)", min_value=0.2, max_value=10.0, value=1.0, step=0.2)
+        with rc3:
+            opt_sl_pts = st.number_input("Option SL Points", min_value=2.0, value=15.0, step=1.0)
+        with rc4:
+            lot_sz = st.number_input("Lot Size (Qty / Lot)", min_value=1, value=NIFTY_LOT_SIZE, step=1)
+
+        atm_strike = int(round(chosen["price"] / 50.0) * 50)
+        max_loss_rs = cap_val * (risk_pct / 100.0)
+        risk_per_lot = opt_sl_pts * lot_sz
+        suggested_lots = max(1, int(math.floor(max_loss_rs / risk_per_lot))) if risk_per_lot > 0 else 1
+        suggested_qty = suggested_lots * lot_sz
+
+        rk1, rk2, rk3, rk4 = st.columns(4)
+        rk1.metric("ATM Strike", f"{atm_strike} CE / PE")
+        rk2.metric("Max Allowed Loss", f"₹{max_loss_rs:,.2f}")
+        rk3.metric("Suggested Lots", f"{suggested_lots} Lot")
+        rk4.metric("Total Qty", f"{suggested_qty}")
+
+        # --- PRE-TRADE DISCIPLINE CHECKLIST & VIRTUAL JOURNAL ---
+        st.markdown("---")
+        st.subheader("✅ Pre-Trade Discipline Checklist & Virtual Journal")
+        c1, c2, c3, c4 = st.columns(4)
+        chk1 = c1.checkbox("Support/Resistance മാർക്ക് ചെയ്തു")
+        chk2 = c2.checkbox("Stop-Loss മുൻകൂട്ടി നിശ്ചയിച്ചു")
+        chk3 = c3.checkbox("ഇന്നത്തെ 1-ട്രേഡ് പരിധി പാലിക്കുന്നു")
+        chk4 = c4.checkbox("FOMO / Revenge ട്രേഡ് അല്ല")
+        all_checked = chk1 and chk2 and chk3 and chk4
+
+        if all_checked:
+            st.success("🟢 Discipline Checklist Complete: പ്രാക്ടീസ് ട്രേഡ് രേഖപ്പെടുത്താൻ തയ്യാറാണ്.")
+        else:
+            st.warning("🟡 4 ചെക്ക്‌ബോക്സുകളും പൂർത്തിയാക്കിയാൽ അച്ചടക്കം കൂടുതൽ ഉറപ്പാക്കാം.")
+
+        plan_dict = st.session_state.last_entry_plan or {}
+        default_model = str(plan_dict.get("model", "Support / Resistance Study"))
+        default_bias = str(plan_dict.get("option_bias", "CE"))
+        if default_bias not in ["CE", "PE", "WAIT"]:
+            default_bias = "CE"
+        default_entry = extract_first_number(plan_dict.get("entry"), chosen["price"])
+        default_sl = extract_first_number(plan_dict.get("sl"), chosen["sl"])
+        default_tgt = extract_first_number(plan_dict.get("target"), chosen["target"])
+
+        with st.form("journal_entry_form", clear_on_submit=True):
+            jf1, jf2, jf3, jf4 = st.columns(4)
+            j_model = jf1.text_input("Setup Model", value=default_model)
+            j_bias = jf2.selectbox("Bias / Side", ["CE", "PE", "BUY", "SELL"], index=0 if default_bias == "CE" else 1)
+            j_entry = jf3.number_input("Entry Level", min_value=0.01, value=float(default_entry), step=5.0)
+            j_qty = jf4.number_input("Quantity", min_value=1, value=int(suggested_qty), step=1)
+
+            jf5, jf6, jf7, jf8 = st.columns(4)
+            j_sl = jf5.number_input("Stop-Loss", min_value=0.0, value=float(default_sl), step=5.0)
+            j_tgt = jf6.number_input("Target", min_value=0.0, value=float(default_tgt), step=5.0)
+            j_rules = jf7.selectbox("Followed Rules?", ["YES", "NO"])
+            j_notes = jf8.text_input("Study Note", placeholder="e.g. Clean rejection at R1")
+
+            if st.form_submit_button("💾 Log Virtual Trade to Journal"):
+                add_journal_trade(
+                    user_name=curr_user,
+                    asset=chosen["name"],
+                    setup_model=j_model.strip() or "Study Setup",
+                    option_bias=j_bias,
+                    entry_price=float(j_entry),
+                    sl_price=float(j_sl),
+                    target_price=float(j_tgt),
+                    qty=int(j_qty),
+                    followed_rules=j_rules,
+                    notes=j_notes.strip(),
+                )
+                st.success("Virtual trade logged in journal!")
+                st.rerun()
+
+        j_df = get_journal_df()
+        if not j_df.empty:
+            closed_j = j_df[j_df["status"] == "CLOSED"]
+            total_pnl = float(closed_j["pnl"].sum()) if not closed_j.empty else 0.0
+            win_rate = (float((closed_j["pnl"] > 0).sum()) / len(closed_j) * 100) if not closed_j.empty else 0.0
+            rule_comp = float((j_df["followed_rules"] == "YES").sum()) / len(j_df) * 100
+
+            jm1, jm2, jm3, jm4 = st.columns(4)
+            jm1.metric("Total Journal Trades", f"{len(j_df)}")
+            jm2.metric("Realized P&L", f"₹{total_pnl:,.2f}")
+            jm3.metric("Win Rate", f"{win_rate:.1f}%")
+            jm4.metric("Rule Discipline", f"{rule_comp:.0f}%")
+
+            open_j = j_df[j_df["status"] == "OPEN"]
+            if not open_j.empty:
+                st.markdown("#### 🟢 Open Journal Trades (Close ചെയ്യാൻ Exit Price നൽകുക)")
+                for _, r in open_j.iterrows():
+                    oc1, oc2, oc3, oc4 = st.columns([2.6, 1.5, 1.5, 1.4])
+                    oc1.write(f"**#{r['id']} {r['asset']} ({r['option_bias']})** | Entry: `{r['entry_price']}` x `{r['qty']}` | {r['setup_model']}")
+                    ex_val = oc2.number_input("Exit Price", min_value=0.01, value=float(r["entry_price"]), step=5.0, key=f"j_exit_{r['id']}")
+                    oc3.caption(f"SL: `{r['sl_price']}` | Tgt: `{r['target_price']}`")
+                    if oc4.button("✅ Close", key=f"j_close_{r['id']}"):
+                        p_val = close_journal_trade(int(r["id"]), float(ex_val))
+                        st.success(f"Trade #{r['id']} closed | P&L: ₹{p_val:,.2f}")
+                        st.rerun()
+
+            st.dataframe(j_df, use_container_width=True)
+
+        # --- AI END-OF-DAY MISTAKE REVIEWER ---
+        st.markdown("---")
+        st.subheader("📝 AI End-of-Day Mistake & Discipline Reviewer")
+        if st.button("🔍 Generate AI Journal & Mistake Review"):
+            with st.spinner("Reviewing your journal trades & discipline..."):
+                review_md = get_ai_mistake_review(j_df)
+            st.markdown(review_md)
+
     else:
         st.warning("Fetching Live Market Data... മാർക്കറ്റ് അവധി ദിവസമാണെങ്കിൽ അവസാന ക്ലോസിങ് ഡാറ്റ ലോഡ് ആകുന്നതാണ്.")
