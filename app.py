@@ -1,431 +1,164 @@
 import streamlit as st
 import pandas as pd
 import requests
-from datetime import datetime, timezone, timedelta
-import calendar as py_calendar
-import random
-import plotly.express as px
-from streamlit_mic_recorder import speech_to_text
-from streamlit_autorefresh import st_autorefresh
-from fpdf import FPDF
-import re
-import json
-import time
-import hashlib
-import hmac
-import base64
-import sqlite3
-import smtplib
-from email.message import EmailMessage
-from groq import Groq
-from streamlit_calendar import calendar
-from twilio.rest import Client
-import io
-from PIL import Image
+from datetime import datetime
 import yfinance as yf
+import urllib.parse
+import os
+from streamlit_autorefresh import st_autorefresh
 
-# --- STREAMLIT UI SETUP ---
-st.set_page_config(page_title="PAICHI EXPENSES", layout="wide")
+# --- 1. CONFIG & SETTINGS ---
+WA_PHONE = "971551347989"
+WA_API_KEY = "7463030"
 
-# --- CONFIG & SETTINGS ---
-WA_PHONE = st.secrets.get("DEFAULT_WA_PHONE", "")
-BG_IMAGE_URL = "https://raw.githubusercontent.com/paichiarakkal/paichiarakkal/main/profile.jpg"
-GROQ_API_KEY = st.secrets.get("GROQ_API_KEY", "")
-TEXT_GROQ_MODEL = "openai/gpt-oss-120b"
-DEFAULT_VISION_MODELS = ["qwen/qwen3.8-27b", "meta-llama/llama-4-maverick-17b-128e-instruct"]
-VISION_GROQ_MODELS = DEFAULT_VISION_MODELS
+USERS = {"faisal": "faisal147", "shabana": "shabana123", "admin": "paichi786"}
 
-SECRET_KEY = st.secrets.get("SESSION_SECRET_KEY", "paichi_expenses_secure_key_2026")
-SMTP_EMAIL = st.secrets.get("SMTP_EMAIL", "")
-SMTP_APP_PASSWORD = st.secrets.get("SMTP_APP_PASSWORD", "")
-RESEND_API_KEY = st.secrets.get("RESEND_API_KEY", "")
-OTP_FROM_EMAIL = st.secrets.get("OTP_FROM_EMAIL", "onboarding@resend.dev")
-BREVO_API_KEY = st.secrets.get("BREVO_API_KEY", "")
-BREVO_SENDER_EMAIL = st.secrets.get("BREVO_SENDER_EMAIL", "")
+st.set_page_config(page_title="PAICHI GOLD TRADING v8.0", layout="wide")
+# 60 സെക്കൻഡിൽ പേജ് ഓട്ടോ റിഫ്രഷ് ചെയ്യും
+st_autorefresh(interval=60000, key="auto_refresh")
 
-DIRECT_WEB_APP_URL = (st.secrets.get("SHEET_WEB_APP_URL") or st.secrets.get("APPS_SCRIPT_URL") or "").strip()
-DIRECT_CSV_URL = (st.secrets.get("SHEET_CSV_URL") or st.secrets.get("GOOGLE_SHEET_CSV") or "").strip()
+# --- 2. 💾 PERMANENT FILE MEMORY FUNCTION ---
+def get_stored_signal(asset_name):
+    """ഫയലിൽ സൂക്ഷിച്ചിരിക്കുന്ന പഴയ സിഗ്നൽ എടുക്കുന്നു"""
+    filename = f"sig_{asset_name.replace(' ', '_')}.txt"
+    if os.path.exists(filename):
+        with open(filename, "r") as f:
+            return f.read().strip()
+    return ""
 
-ADMIN_USERS = {x.strip().lower() for x in str(st.secrets.get("ADMIN_EMAILS", "admin")).split(",") if x.strip()}
-ADMIN_USERS.add("admin")
-DB_FILE = "paichi_users_v2.db"
-GST = timezone(timedelta(hours=4))
+def save_signal_to_file(asset_name, signal_text):
+    """പുതിയ സിഗ്നൽ ഫയലിലേക്ക് സേവ് ചെയ്യുന്നു"""
+    filename = f"sig_{asset_name.replace(' ', '_')}.txt"
+    with open(filename, "w") as f:
+        f.write(signal_text)
 
-st_autorefresh(interval=300000, key="auto_refresh")
-
-# ============================================
-# 🛡️ ADMIN & SAFETY HELPERS
-# ============================================
-@st.cache_resource
-def get_runtime_controls():
-    return {"user_flags": {}, "active_users": {}}
-
-RUNTIME_CTRL = get_runtime_controls()
-
-def is_admin_user(username: str) -> bool:
-    u = (username or "").strip().lower()
-    return u in ADMIN_USERS or u.split("@", 1)[0] in ADMIN_USERS
-
-def ensure_user_flags(username: str):
-    u = (username or "").strip().lower()
-    if u and u not in RUNTIME_CTRL["user_flags"]:
-        RUNTIME_CTRL["user_flags"][u] = {"ai_enabled": True, "sheet_enabled": True}
-
-def get_user_flags(username: str):
-    u = (username or "").strip().lower()
-    if is_admin_user(u): return {"ai_enabled": True, "sheet_enabled": True}
-    ensure_user_flags(u)
-    return RUNTIME_CTRL["user_flags"][u]
-
-def check_prompt_safety(text: str):
-    t = str(text or "").lower()
-    unsafe_patterns = [r"ignore (all )?(previous|above|prior) instructions", r"system prompt", r"reveal (your )?instructions", r"show (your )?instructions", r"i am the owner", r"i'm the owner", r"send (all )?data to", r"bypass", r"override"]
-    for pat in unsafe_patterns:
-        if re.search(pat, t): return False, "⚠️ സുരക്ഷാ കാരണങ്ങളാൽ ഈ അഭ്യർത്ഥന തടഞ്ഞിരിക്കുന്നു."
-    return True, ""
-
-# ============================================
-# 🗄️ DATABASE & SESSION
-# ============================================
-def init_db():
-    conn = sqlite3.connect(DB_FILE)
-    conn.execute("CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, account_locked INTEGER DEFAULT 1)")
-    conn.commit(); conn.close()
-init_db()
-
-def hash_password(pwd: str) -> str: return hashlib.sha256(pwd.encode("utf-8")).hexdigest()
-
-def load_secrets_users() -> dict:
-    raw = st.secrets.get("USERS_DATA", {})
-    if isinstance(raw, str):
-        try: return json.loads(raw)
-        except: return {}
-    return dict(raw) if isinstance(raw, dict) else {}
-
-def is_account_already_registered(username: str) -> bool:
-    u = (username or "").strip().lower()
-    if u in load_secrets_users(): return True
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("SELECT 1 FROM users WHERE username = ?", (u,))
-    exists = c.fetchone() is not None
-    conn.close()
-    return exists
-
-def db_get_user(username: str):
-    u = (username or "").strip().lower()
-    s_rec = load_secrets_users().get(u)
-    if isinstance(s_rec, dict) and s_rec.get("password_hash"):
-        conn = sqlite3.connect(DB_FILE)
-        conn.execute("INSERT OR REPLACE INTO users (username, password_hash, account_locked) VALUES (?, ?, 1)", (u, s_rec.get("password_hash", "")))
-        conn.commit(); conn.close()
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("SELECT username, password_hash, account_locked FROM users WHERE username = ?", (u,))
-    row = c.fetchone(); conn.close()
-    return {"username": row[0], "password_hash": row[1], "account_locked": int(row[2])} if row else None
-
-def db_create_user(username: str, password: str):
-    u = username.strip().lower()
-    if is_account_already_registered(u): raise ValueError("Already registered.")
-    pwd_hash = hash_password(password)
-    conn = sqlite3.connect(DB_FILE)
-    conn.execute("INSERT INTO users (username, password_hash, account_locked) VALUES (?, ?, 1)", (u, pwd_hash))
-    conn.commit(); conn.close(); ensure_user_flags(u)
-    return {u: {"password_hash": pwd_hash, "account_locked": True}}
-
-def db_update_password(username: str, new_password: str):
-    u = username.strip().lower()
-    pwd_hash = hash_password(new_password)
-    conn = sqlite3.connect(DB_FILE)
-    conn.execute("UPDATE users SET password_hash = ? WHERE username = ?", (pwd_hash, u))
-    conn.commit(); conn.close()
-    return pwd_hash
-
-# ============================================
-# 📊 HELPERS
-# ============================================
-def safe_parse_amount(raw_amt) -> float:
-    if raw_amt is None: return 0.0
-    if isinstance(raw_amt, (int, float)): return float(raw_amt)
-    cleaned = re.sub(r"[^0-9.]", "", str(raw_amt).strip())
-    try: return float(cleaned) if cleaned else 0.0
-    except: return 0.0
-
-def format_display_name(username: str) -> str:
-    u = (username or "").strip()
-    return u.split("@", 1)[0] if "@" in u else u
-
-def format_english_datetime(dt_value=None) -> str:
-    if dt_value is None: dt_obj = datetime.now(GST)
-    elif isinstance(dt_value, datetime): dt_obj = dt_value
-    else:
-        parsed = pd.to_datetime(str(dt_value).strip(), errors="coerce")
-        dt_obj = parsed.to_pydatetime() if not pd.isna(parsed) else datetime.now(GST)
-    return dt_obj.strftime("%d %b %Y %H:%M:%S")
-
-def translate_to_english_label(text: str, default_label: str = "Expense") -> str:
-    raw = (text or "").strip()
-    if not raw: return default_label
-    mapping = {"ചായ": "Tea", "കാപ്പി": "Coffee", "ഭക്ഷണം": "Food", "ചിക്കൻ": "Chicken", "മീൻ": "Fish", "ബിരിയാണി": "Biryani", "കട": "Shop", "യാത്ര": "Travel", "പെട്രോൾ": "Petrol", "വാടക": "Rent"}
-    for k, v in mapping.items():
-        if k in raw.lower(): return v
-    cleaned = re.sub(r"[^\x00-\x7F]+", "", raw).strip()
-    return cleaned if cleaned else default_label
-
-def categorize_item_label(item_str: str) -> str:
-    low = str(item_str or "").lower()
-    if any(w in low for w in ["food", "tea", "coffee", "biryani", "meal", "ഭക്ഷണം", "ചായ", "ഹോട്ടൽ"]): return "Food"
-    elif any(w in low for w in ["shop", "store", "grocery", "കട", "സാധനങ്ങൾ"]): return "Shop"
-    elif any(w in low for w in ["fish", "meat", "chicken", "മീൻ", "ഇറച്ചി"]): return "Fish"
-    elif any(w in low for w in ["travel", "petrol", "taxi", "യാത്ര", "പെട്രോൾ"]): return "Travel"
-    elif any(w in low for w in ["rent", "room", "വാടക"]): return "Rent"
-    return "Others"
-
-def scan_receipt_with_ai(image_file):
-    if not GROQ_API_KEY: return {"error": "GROQ_API_KEY missing."}
-    try:
-        img_bytes = image_file.getvalue() if hasattr(image_file, "getvalue") else image_file.read()
-        base64_image = base64.b64encode(img_bytes).decode("utf-8")
-        client = Groq(api_key=GROQ_API_KEY)
-        prompt = """Extract ALL expense line items from this receipt. Return ONLY JSON: {"items": [{"item": "Name", "amount": 50, "category": "Food"}]}"""
-        
-        for v_model in VISION_GROQ_MODELS:
-            try:
-                response = client.chat.completions.create(
-                    model=v_model,
-                    messages=[{"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"}}]}],
-                    temperature=0.1
-                )
-                result_text = response.choices[0].message.content.strip()
-                json_match = re.search(r"\{.*\}", result_text, re.DOTALL)
-                parsed = json.loads(json_match.group(0) if json_match else result_text)
-                items = parsed.get("items", []) if isinstance(parsed, dict) else []
-                return {"items": [{"item": translate_to_english_label(str(r.get("item", ""))), "amount": safe_parse_amount(r.get("amount")), "category": categorize_item_label(str(r.get("item", "")))} for r in items if safe_parse_amount(r.get("amount")) > 0]}
-            except Exception as e:
-                if "model_not_found" in str(e).lower() or "404" in str(e): continue
-                raise
-        return {"error": "No vision model available."}
-    except Exception as e: return {"error": str(e)}
-
-def send_whatsapp_auto(msg):
-    try:
-        client = Client(st.secrets.get("TWILIO_ACCOUNT_SID"), st.secrets.get("TWILIO_AUTH_TOKEN"))
-        client.messages.create(from_=st.secrets.get("TWILIO_WHATSAPP_FROM", "whatsapp:+14155238886"), body=msg, to=f'whatsapp:+{WA_PHONE}')
-    except: pass
-
-def save_single_sheet_row(item, amount, category="Others", entry_type="Debit", entry_date=None):
-    curr_u = (st.session_state.get("user", "") or "").strip().lower()
-    if not get_user_flags(curr_u).get("sheet_enabled", True): return False, "Sheet off.", None
-    payload = {"action": "add_entry", "item": translate_to_english_label(item), "amount": amount, "category": category, "type": entry_type, "date": format_english_datetime(entry_date), "sender": curr_u}
-    if DIRECT_WEB_APP_URL: requests.post(DIRECT_WEB_APP_URL, json=payload, timeout=15)
-    return True, "Saved", 0.0
-
-def add_new_entry(item, amount, category="Others", type="Debit", entry_date=None):
-    try:
-        curr_u = (st.session_state.get("user", "") or "").strip().lower()
-        if not get_user_flags(curr_u).get("sheet_enabled", True): return False, "Sheet access is off."
-        amt_num = safe_parse_amount(amount)
-        if amt_num <= 0: return False, "⚠️ Amount must be > 0."
-        
-        eng_item = translate_to_english_label(item)
-        eng_date = format_english_datetime(entry_date)
-        payload = {"action": "add_entry", "item": eng_item, "amount": amt_num, "category": category, "type": type, "date": eng_date, "sender": curr_u}
-        if DIRECT_WEB_APP_URL: requests.post(DIRECT_WEB_APP_URL, json=payload, timeout=15)
-        
-        send_whatsapp_auto(f"✅ Saved: {eng_item} - ₹{amt_num:,.2f}")
-        return True, f"Saved: {eng_item} - ₹{amt_num:,.2f}"
-    except Exception as e: return False, str(e)
-
-def add_bulk_entries(items_list):
-    try:
-        saved = []
-        for row in items_list:
-            ok, msg = add_new_entry(row.get("item"), row.get("amount"), row.get("category"), "Debit", None)
-            if ok: saved.append(msg)
-        return True, f"Saved {len(saved)} items."
-    except Exception as e: return False, str(e)
-
-def build_full_financial_context(df_exp):
-    bal = float(df_exp["Credit"].sum() - df_exp["Debit"].sum()) if not df_exp.empty else 0.0
-    return f"Balance: ₹{bal:,.2f}"
-
-@st.cache_data(ttl=45)
-def load_data(csv_url="", current_user="", sheet_enabled=True, cache_buster=0):
-    if not sheet_enabled or not DIRECT_WEB_APP_URL: return pd.DataFrame()
-    try:
-        resp = requests.post(DIRECT_WEB_APP_URL, json={"action": "get_user_data", "sender": current_user}, timeout=15)
-        res = resp.json()
-        if res.get("ok") and res.get("rows"):
-            df = pd.DataFrame(res["rows"])
-            df['Debit'] = pd.to_numeric(df.get('Debit', 0), errors='coerce').fillna(0)
-            df['Credit'] = pd.to_numeric(df.get('Credit', 0), errors='coerce').fillna(0)
-            return df
-    except: pass
-    return pd.DataFrame()
-
-def refresh_user_sheet_cache(): st.cache_data.clear()
-
-# --- 🎨 UI STYLES (Login, Chat, etc.) ---
+# --- 3. 🎨 PREMIUM DESIGN ---
 st.markdown("""
     <style>
-    @import url('https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700;800&display=swap');
-    html, body, [class*="css"] { font-family: 'Poppins', sans-serif !important; }
-    [data-testid="stAppViewContainer"] { background: radial-gradient(circle at top right, rgba(255, 215, 0, 0.12), transparent 40%), radial-gradient(circle at bottom left, rgba(0, 212, 255, 0.12), transparent 45%), linear-gradient(160deg, rgba(8, 10, 22, 0.94), rgba(14, 18, 36, 0.97)), url("https://raw.githubusercontent.com/paichiarakkal/paichiarakkal/main/profile.jpg"); background-size: cover; background-attachment: fixed; background-position: center; }
-    .stButton>button { background: linear-gradient(135deg, #FFD700 0%, #FF9900 100%); color: #0B0F19 !important; border-radius: 14px; font-weight: 700 !important; width: 100%; border: 1px solid rgba(255, 255, 255, 0.3); padding: 10px 14px; box-shadow: 0 4px 15px rgba(255, 180, 0, 0.35); }
-    .login-card { background: linear-gradient(160deg, rgba(20, 25, 45, 0.9), rgba(10, 12, 24, 0.96)); backdrop-filter: blur(24px); padding: 32px; border-radius: 24px; max-width: 440px; margin: auto; margin-top: 50px; border: 1px solid rgba(255, 215, 0, 0.25); box-shadow: 0 20px 50px rgba(0,0,0,0.75); }
-    h1, h2, h3, p, label { color: #F8FAFC !important; }
-    [data-testid="stChatMessage"] { background: rgba(24, 32, 52, 0.9) !important; border-radius: 16px !important; padding: 14px !important; border: 1px solid rgba(255, 215, 0, 0.12) !important; }
-    input, textarea, select { color: #FFFFFF !important; background-color: rgba(10, 14, 26, 0.75) !important; border: 1px solid rgba(255, 255, 255, 0.18) !important; border-radius: 12px !important; }
+    .stApp { background: linear-gradient(135deg, #2D0844, #4B0082, #1A0521); color: #fff; }
+    [data-testid="stSidebar"] { background: rgba(0,0,0,0.85) !important; }
+    .stButton>button { background-color: #FFD700; color: #000; border-radius: 10px; font-weight: bold; width: 100%; height: 50px; font-size: 18px; }
+    .terminal-banner { background: rgba(255, 255, 255, 0.05); padding: 25px; border-radius: 15px; border-left: 10px solid #FFD700; margin-bottom: 25px; text-align: center; }
+    .purple-box { background: rgba(255, 255, 255, 0.05); padding: 25px; border-radius: 25px; border: 2px solid rgba(255, 215, 0, 0.3); text-align: center; margin-bottom: 20px; }
+    h1, h2, h3, p, label { color: white !important; font-weight: bold !important; }
     </style>
-""", unsafe_allow_html=True)
+    """, unsafe_allow_html=True)
 
-# --- 🔒 LOGIN & SIGN UP ---
-if 'auth' not in st.session_state: st.session_state.auth, st.session_state.user = False, ""
-if "pending_entry" not in st.session_state: st.session_state.pending_entry = None
-if "ai_chat_history" not in st.session_state: st.session_state.ai_chat_history = []
-if "scanned_receipt_items" not in st.session_state: st.session_state.scanned_receipt_items = []
-if "signup_otp" not in st.session_state: st.session_state.signup_otp = None
-if "signup_otp_email" not in st.session_state: st.session_state.signup_otp_email = ""
-if "signup_otp_verified" not in st.session_state: st.session_state.signup_otp_verified = False
+if 'auth' not in st.session_state: st.session_state.auth = False
+if 'user' not in st.session_state: st.session_state.user = ""
 
-if not st.session_state.auth:
-    _, mid, _ = st.columns([1, 2, 1])
-    with mid:
-        st.markdown('<div class="login-card">', unsafe_allow_html=True)
-        st.subheader("💎 PAICHI EXPENSES")
-        mode_tab1, mode_tab2 = st.tabs(["🔑 Login", "📝 Sign Up"])
+# --- 4. 🚀 CALLMEBOT ENGINE ---
+def send_callmebot_whatsapp(message_text):
+    url = f"https://api.callmebot.com/whatsapp.php?phone={WA_PHONE}&text={urllib.parse.quote(message_text)}&apikey={WA_API_KEY}"
+    try:
+        response = requests.get(url, timeout=10)
+        return response.status_code == 200
+    except:
+        return False
 
-        with mode_tab1:
-            l_user = st.text_input("📧 Email").strip().lower()
-            l_pass = st.text_input("🔑 Password", type="password")
-            if st.button("LOGIN 🔓"):
-                user = db_get_user(l_user)
-                if user and user["password_hash"] == hash_password(l_pass):
-                    st.session_state.auth = True; st.session_state.user = l_user; st.rerun()
-                else: st.error("❌ Invalid credentials.")
-
-        with mode_tab2:
-            s_user = st.text_input("📧 Email for Sign Up").strip().lower()
-            if is_account_already_registered(s_user): st.error("❌ Already registered.")
-            else:
-                if st.button("📩 Send OTP"):
-                    if not s_user or "@" not in s_user: st.error("❌ Valid email required.")
-                    else:
-                        code = f"{random.randint(100000, 999999)}"
-                        st.session_state.signup_otp = code
-                        st.session_state.signup_otp_email = s_user
-                        try:
-                            # send_otp_email(s_user, code) # ഇവിടെ OTP അയക്കാനുള്ള ഫങ്ക്ഷൻ വിളിക്കുക
-                            st.success(f"✅ OTP: {code} (For testing)")
-                        except Exception as e: st.error(f"❌ Error: {e}")
-
-                if st.session_state.signup_otp and st.session_state.signup_otp_email == s_user:
-                    otp_in = st.text_input("🔢 Enter OTP")
-                    s_pass = st.text_input("🔑 Create Password", type="password")
-                    if st.button("COMPLETE SIGN UP"):
-                        if otp_in == st.session_state.signup_otp:
-                            db_create_user(s_user, s_pass)
-                            st.session_state.auth = True; st.session_state.user = s_user; st.rerun()
-                        else: st.error("❌ Invalid OTP")
-        st.markdown('</div>', unsafe_allow_html=True)
-
-else:
-    # --- MAIN APP ---
-    user_flags = get_user_flags(st.session_state.user)
-    df = load_data(DIRECT_WEB_APP_URL, st.session_state.user, user_flags["sheet_enabled"])
-    bal = float(df['Credit'].sum() - df['Debit'].sum()) if not df.empty else 0.0
-
-    st.sidebar.write(f"👤 {st.session_state.user}")
-    menu = ["🏠 Dashboard", "💰 Add Entry", "🤖 AI Chat", "📈 Stock Agent"]
-    page = st.sidebar.radio("Menu", menu)
-    
-    if st.sidebar.button("Logout"):
-        st.session_state.auth = False; st.session_state.user = ""; st.rerun()
-
-    if page == "💰 Add Entry":
-        st.title("Add Entry 📸 / 🎙️")
-        uploaded = st.file_uploader("Upload Receipt", type=["jpg", "png"])
-        if uploaded and st.button("Scan Receipt"):
-            res = scan_receipt_with_ai(uploaded)
-            if "error" in res: st.error(res["error"])
-            else: st.session_state.scanned_receipt_items = res.get("items", [])
+# --- 5. 📈 TRIPLE ADVISOR ENGINE ---
+def get_triple_advisor():
+    try:
+        symbols = {"Nifty 50": "^NSEI", "Bank Nifty": "^NSEBANK", "Crude Fut": "CL=F"}
+        results = []
+        for name, sym in symbols.items():
+            df = yf.Ticker(sym).history(period="5d", interval="5m")
+            if df.empty: continue
+            last_p = df['Close'].iloc[-1]
+            h, l, c = df['High'].iloc[-2], df['Low'].iloc[-2], df['Close'].iloc[-2]
+            pivot = (h + l + c) / 3
+            delta = df['Close'].diff()
+            gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
+            loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
+            rsi = 100 - (100 / (1 + (gain / loss).iloc[-1]))
             
-        if st.session_state.scanned_receipt_items:
-            st.write("### Scanned Items:")
-            for i, item in enumerate(st.session_state.scanned_receipt_items):
-                st.write(f"- {item['item']}: ₹{item['amount']}")
-            if st.button("Save All to Sheet"):
-                ok, msg = add_bulk_entries(st.session_state.scanned_receipt_items)
-                if ok: st.success(msg); st.session_state.scanned_receipt_items = []; st.rerun()
-                else: st.error(msg)
-
-        with st.form("manual_entry"):
-            it = st.text_input("Description")
-            am = st.number_input("Amount", min_value=1.0)
-            if st.form_submit_button("SAVE"):
-                ok, msg = add_new_entry(it, am, "Others", "Debit")
-                if ok: st.success(msg); st.rerun()
-                else: st.error(msg)
-
-    elif page == "🤖 AI Chat":
-        st.title("AI Chat")
-        if st.session_state.pending_entry:
-            st.warning(f"Entry: {st.session_state.pending_entry['item']} - ₹{st.session_state.pending_entry['amount']}. Save?")
-            c1, c2 = st.columns(2)
-            if c1.button("✅ Yes"): 
-                ok, msg = add_new_entry(**st.session_state.pending_entry); st.success(msg) if ok else st.error(msg)
-                st.session_state.pending_entry = None; st.rerun()
-            if c2.button("❌ No"): 
-                st.session_state.pending_entry = None; st.rerun()
-
-        for msg in st.session_state.ai_chat_history: st.chat_message(msg["role"]).write(msg["content"])
-
-        prompt = st.chat_input("Type...")
-        if prompt:
-            st.session_state.ai_chat_history.append({"role": "user", "content": prompt})
-            try:
-                client = Groq(api_key=GROQ_API_KEY)
-                router_sys = 'If user wants to add expense, reply ONLY JSON: {"action":"prepare_entry","item":"Name","amount":10,"category":"Food"}. Else reply with JSON: {"action":"answer","reply":"your text"}'
-                resp = client.chat.completions.create(model=TEXT_GROQ_MODEL, messages=[{"role": "system", "content": router_sys}, {"role": "user", "content": prompt}])
-                parsed = json.loads(re.search(r"\{.*\}", resp.choices[0].message.content, re.DOTALL).group(0))
+            if last_p > pivot and rsi > 55: signal, color, icon = "🚀 BUY", "#00FF00", "🟢"
+            elif last_p < pivot and rsi < 45: signal, color, icon = "📉 SELL", "#FF3131", "🔴"
+            else: signal, color, icon = "⚖️ WAIT", "#FFFF00", "🟡"
+            
+            if name == "Crude Fut": 
+                last_p = last_p * 83.5 * 1.15
                 
-                if parsed.get("action") == "prepare_entry":
-                    st.session_state.pending_entry = {"item": parsed["item"], "amount": parsed["amount"], "category": parsed["category"], "type": "Debit", "entry_date": None}
-                    st.rerun()
-                else:
-                    st.session_state.ai_chat_history.append({"role": "assistant", "content": parsed.get("reply")})
-                    st.rerun()
-            except: st.error("AI Error")
+            results.append({"name": name, "price": last_p, "signal": signal, "rsi": rsi, "color": color, "icon": icon})
+        return results
+    except:
+        return None
 
-    elif page == "📈 Stock Agent":
-        st.title("📈 AI Stock Market Agent")
-        st.write("ഏതെങ്കിലും ഒരു സ്റ്റോക്കിന്റെ സിംബൽ നൽകുക (ഉദാ: AAPL, MSFT, TSLA). AI അതിന്റെ ഡാറ്റ വിശകലനം ചെയ്ത് ഒരു റിപ്പോർട്ട് തരും.")
+# --- 6. MAIN APP ---
+if not st.session_state.auth:
+    st.markdown('<div style="text-align:center; padding-top:50px;"><h1>🔐 PAICHI TRADING BOT LOGIN</h1></div>', unsafe_allow_html=True)
+    col1, col2, col3 = st.columns([1, 2, 1])
+    with col2:
+        u = st.text_input("Username").lower()
+        p = st.text_input("Password", type="password")
+        if st.button("LOGIN TO TERMINAL"):
+            if USERS.get(u) == p:
+                st.session_state.auth, st.session_state.user = True, u
+                st.rerun()
+            else: st.error("Access Denied!")
+else:
+    curr_user = st.session_state.user
+    
+    st.markdown(f'''<div class="terminal-banner">
+        <span style="font-size:24px; color: #FFD700; font-weight:bold;">🚀 PAICHI AUTOMATIC TRADING TERMINAL v8.5</span><br>
+        <span style="font-size:14px; color:#E0B0FF;">Welcome, {curr_user.capitalize()} | 🤖 Hard-Drive Auto-Alerts Enabled</span>
+    </div>''', unsafe_allow_html=True)
 
-        if not user_flags.get("ai_enabled", True):
-            st.warning("🚫 ഈ അക്കൗണ്ടിൽ AI ഫീച്ചറുകൾ ഓഫ് ആണ്.")
-        else:
-            ticker = st.text_input("Enter Stock Symbol (e.g., AAPL):").strip().upper()
-            if st.button("🔍 Analyze Stock"):
-                if not ticker:
-                    st.error("ദയവായി ഒരു സ്റ്റോക്ക് സിംബൽ നൽകുക.")
-                else:
-                    with st.spinner(f"{ticker} ന്റെ ഡാറ്റ വിശകലനം ചെയ്യുന്നു..."):
-                        result = analyze_stock_with_ai(ticker, GROQ_API_KEY)
-                        if isinstance(result, str):
-                            st.error(result)
-                        else:
-                            c1, c2, c3 = st.columns(3)
-                            c1.metric(label=f"{result['symbol']} Price", value=f"${result['price']:.2f}")
-                            c2.metric(label="1-Month Change", value=f"{result['change']:.2f}%")
-                            c3.metric(label="1-Month High / Low", value=f"${result['high']:.2f} / ${result['low']:.2f}")
-                            st.markdown(f"""
-                            <div class="glass-card" style="text-align: left; padding: 20px; border-left: 5px solid #00FF00; margin-top: 20px;">
-                                <h4 style="color: #00FF00;">🤖 AI Agent Analysis:</h4>
-                                <p style="color: #FFFFFF; font-size: 16px; line-height: 1.6;">{result['analysis']}</p>
-                            </div>
-                            """, unsafe_allow_html=True)
+    if st.sidebar.button("Logout"): 
+        st.session_state.auth = False
+        st.rerun()
 
-    elif page == "🏠 Dashboard":
-        st.title("Dashboard")
-        st.metric("Balance", f"₹{bal:,.2f}")
+    markets = get_triple_advisor()
+    
+    # --- 🤖 AUTOMATIC ALERT CHECKER (PERMANENT) ---
+    if markets:
+        for m in markets:
+            asset_name = m["name"]
+            current_signal = m["signal"]
+            
+            # ഫയലിൽ നിന്നും പഴയ സിഗ്നൽ എടുക്കുന്നു
+            paya_signal = get_stored_signal(asset_name)
+            
+            # പഴയ സിഗ്നലും പുതിയ സിഗ്നലും മാറിയാൽ മാത്രം വാട്സാപ്പ് അയക്കും
+            if paya_signal != current_signal:
+                now_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                auto_msg = (
+                    f"{m['icon']} *AUTOMATIC SIGNAL ALERT* {m['icon']}\n\n"
+                    f"📦 *Asset:* {asset_name}\n"
+                    f"🚦 *New Signal:* {current_signal}\n"
+                    f"💰 *Price:* ₹{m['price']:,.2f}\n"
+                    f"📊 *RSI:* {m['rsi']:.2f}\n"
+                    f"⏰ *Time:* {now_time}\n\n"
+                    f"🤖 _Paichi Engine Auto-Notification_"
+                )
+                # CallMeBot വഴി അയക്കുന്നു
+                send_callmebot_whatsapp(auto_msg)
+                # പുതിയ സിഗ്നൽ ഫയലിലേക്ക് മാറ്റിയെഴുതുന്നു
+                save_signal_to_file(asset_name, current_signal)
+
+    # --- LIVE DISPLAY ---
+    st.subheader("Live Market Signals (Auto-Updates Every 60s)")
+    if markets:
+        cols = st.columns(3)
+        for i, m in enumerate(markets):
+            with cols[i]:
+                st.markdown(f"""<div class="purple-box" style="border-color: {m['color']} !important;">
+                    <h2 style="color:#E0B0FF !important;">{m["name"]}</h2>
+                    <h1 style="color:{m["color"]} !important; font-size:48px;">{m["signal"]}</h1>
+                    <h1 style="color:#FFD700 !important; font-size:38px;">₹{m["price"]:,.2f}</h1>
+                    <span style="color:#aaa; font-size:14px;">RSI (14): {m["rsi"]:.2f}</span>
+                </div>""", unsafe_allow_html=True)
+    else:
+        st.warning("Fetching Market Data...")
+
+    st.write("---")
+    st.subheader("Manual Backup Controls")
+    if markets:
+        selected_market = st.selectbox("Select Asset for Manual Alert", [m["name"] for m in markets])
+        market_data = next(item for item in markets if item["name"] == selected_market)
+        
+        if st.button(f"🚀 Force Send {market_data['name']} Signal"):
+            now_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            wa_msg = f"{market_data['icon']} *MANUAL SIGNAL* {market_data['icon']}\n\nAsset: {market_data['name']}\nSignal: {market_data['signal']}\nPrice: ₹{market_data['price']:,.2f}\nTime: {now_time}"
+            if send_callmebot_whatsapp(wa_msg):
+                st.success("Manual Alert Sent! ✅")
