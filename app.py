@@ -22,7 +22,7 @@ from streamlit_calendar import calendar
 from twilio.rest import Client
 import io
 from PIL import Image
-import yfinance as yf # 🆕 Stock Market Agent-ന് വേണ്ടി
+import yfinance as yf
 
 # --- STREAMLIT UI SETUP ---
 st.set_page_config(page_title="PAICHI EXPENSES", layout="wide")
@@ -85,7 +85,7 @@ def check_prompt_safety(text: str):
     return True, ""
 
 # ============================================
-# 🗄️ DATABASE
+# 🗄️ DATABASE & SESSION
 # ============================================
 def init_db():
     conn = sqlite3.connect(DB_FILE)
@@ -266,68 +266,85 @@ def load_data(csv_url="", current_user="", sheet_enabled=True, cache_buster=0):
 
 def refresh_user_sheet_cache(): st.cache_data.clear()
 
-# 🆕 STOCK MARKET AGENT FUNCTION
-def analyze_stock_with_ai(ticker_symbol, groq_key):
-    try:
-        stock = yf.Ticker(ticker_symbol)
-        hist = stock.history(period="1mo")
-        if hist.empty: return f"❌ '{ticker_symbol}' വിവരങ്ങൾ കണ്ടെത്താനായില്ല. ശരിയായ സിംബൽ ആണോ എന്ന് പരിശോധിക്കുക (ഉദാ: AAPL, TSLA)."
-        
-        current_price = hist['Close'].iloc[-1]
-        start_price = hist['Close'].iloc[0]
-        price_change = ((current_price - start_price) / start_price) * 100
-        high_price = hist['High'].max()
-        low_price = hist['Low'].min()
-
-        prompt = f"""
-        You are an expert Stock Market AI Agent. Analyze the following data for {ticker_symbol} over the last 1 month:
-        - Current Price: ${current_price:.2f}
-        - 1-Month Price Change: {price_change:.2f}%
-        - 1-Month High: ${high_price:.2f}
-        - 1-Month Low: ${low_price:.2f}
-        
-        Provide a brief analysis (maximum 100 words) in Malayalam. Include:
-        1. The current trend (Bullish/Bearish).
-        2. A simple suggestion (Buy/Sell/Hold).
-        3. A disclaimer that this is not financial advice.
-        """
-        client = Groq(api_key=groq_key)
-        response = client.chat.completions.create(model=TEXT_GROQ_MODEL, messages=[{"role": "user", "content": prompt}], max_tokens=300)
-        
-        return {"symbol": ticker_symbol.upper(), "price": current_price, "change": price_change, "high": high_price, "low": low_price, "analysis": response.choices[0].message.content}
-    except Exception as e: return f"⚠️ എറർ: {str(e)}"
+# --- 🎨 UI STYLES (Login, Chat, etc.) ---
+st.markdown("""
+    <style>
+    @import url('https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700;800&display=swap');
+    html, body, [class*="css"] { font-family: 'Poppins', sans-serif !important; }
+    [data-testid="stAppViewContainer"] { background: radial-gradient(circle at top right, rgba(255, 215, 0, 0.12), transparent 40%), radial-gradient(circle at bottom left, rgba(0, 212, 255, 0.12), transparent 45%), linear-gradient(160deg, rgba(8, 10, 22, 0.94), rgba(14, 18, 36, 0.97)), url("https://raw.githubusercontent.com/paichiarakkal/paichiarakkal/main/profile.jpg"); background-size: cover; background-attachment: fixed; background-position: center; }
+    .stButton>button { background: linear-gradient(135deg, #FFD700 0%, #FF9900 100%); color: #0B0F19 !important; border-radius: 14px; font-weight: 700 !important; width: 100%; border: 1px solid rgba(255, 255, 255, 0.3); padding: 10px 14px; box-shadow: 0 4px 15px rgba(255, 180, 0, 0.35); }
+    .login-card { background: linear-gradient(160deg, rgba(20, 25, 45, 0.9), rgba(10, 12, 24, 0.96)); backdrop-filter: blur(24px); padding: 32px; border-radius: 24px; max-width: 440px; margin: auto; margin-top: 50px; border: 1px solid rgba(255, 215, 0, 0.25); box-shadow: 0 20px 50px rgba(0,0,0,0.75); }
+    h1, h2, h3, p, label { color: #F8FAFC !important; }
+    [data-testid="stChatMessage"] { background: rgba(24, 32, 52, 0.9) !important; border-radius: 16px !important; padding: 14px !important; border: 1px solid rgba(255, 215, 0, 0.12) !important; }
+    input, textarea, select { color: #FFFFFF !important; background-color: rgba(10, 14, 26, 0.75) !important; border: 1px solid rgba(255, 255, 255, 0.18) !important; border-radius: 12px !important; }
+    </style>
+""", unsafe_allow_html=True)
 
 # --- 🔒 LOGIN & SIGN UP ---
 if 'auth' not in st.session_state: st.session_state.auth, st.session_state.user = False, ""
 if "pending_entry" not in st.session_state: st.session_state.pending_entry = None
 if "ai_chat_history" not in st.session_state: st.session_state.ai_chat_history = []
 if "scanned_receipt_items" not in st.session_state: st.session_state.scanned_receipt_items = []
+if "signup_otp" not in st.session_state: st.session_state.signup_otp = None
+if "signup_otp_email" not in st.session_state: st.session_state.signup_otp_email = ""
+if "signup_otp_verified" not in st.session_state: st.session_state.signup_otp_verified = False
 
 if not st.session_state.auth:
     _, mid, _ = st.columns([1, 2, 1])
     with mid:
-        st.subheader("💎 PAICHI EXPENSES LOGIN")
-        l_user = st.text_input("📧 Email").strip().lower()
-        l_pass = st.text_input("🔑 Password", type="password")
-        if st.button("LOGIN 🔓"):
-            user = db_get_user(l_user)
-            if user and user["password_hash"] == hash_password(l_pass):
-                st.session_state.auth = True; st.session_state.user = l_user; st.rerun()
-            else: st.error("❌ Invalid credentials.")
+        st.markdown('<div class="login-card">', unsafe_allow_html=True)
+        st.subheader("💎 PAICHI EXPENSES")
+        mode_tab1, mode_tab2 = st.tabs(["🔑 Login", "📝 Sign Up"])
+
+        with mode_tab1:
+            l_user = st.text_input("📧 Email").strip().lower()
+            l_pass = st.text_input("🔑 Password", type="password")
+            if st.button("LOGIN 🔓"):
+                user = db_get_user(l_user)
+                if user and user["password_hash"] == hash_password(l_pass):
+                    st.session_state.auth = True; st.session_state.user = l_user; st.rerun()
+                else: st.error("❌ Invalid credentials.")
+
+        with mode_tab2:
+            s_user = st.text_input("📧 Email for Sign Up").strip().lower()
+            if is_account_already_registered(s_user): st.error("❌ Already registered.")
+            else:
+                if st.button("📩 Send OTP"):
+                    if not s_user or "@" not in s_user: st.error("❌ Valid email required.")
+                    else:
+                        code = f"{random.randint(100000, 999999)}"
+                        st.session_state.signup_otp = code
+                        st.session_state.signup_otp_email = s_user
+                        try:
+                            # send_otp_email(s_user, code) # ഇവിടെ OTP അയക്കാനുള്ള ഫങ്ക്ഷൻ വിളിക്കുക
+                            st.success(f"✅ OTP: {code} (For testing)")
+                        except Exception as e: st.error(f"❌ Error: {e}")
+
+                if st.session_state.signup_otp and st.session_state.signup_otp_email == s_user:
+                    otp_in = st.text_input("🔢 Enter OTP")
+                    s_pass = st.text_input("🔑 Create Password", type="password")
+                    if st.button("COMPLETE SIGN UP"):
+                        if otp_in == st.session_state.signup_otp:
+                            db_create_user(s_user, s_pass)
+                            st.session_state.auth = True; st.session_state.user = s_user; st.rerun()
+                        else: st.error("❌ Invalid OTP")
+        st.markdown('</div>', unsafe_allow_html=True)
+
 else:
+    # --- MAIN APP ---
     user_flags = get_user_flags(st.session_state.user)
     df = load_data(DIRECT_WEB_APP_URL, st.session_state.user, user_flags["sheet_enabled"])
     bal = float(df['Credit'].sum() - df['Debit'].sum()) if not df.empty else 0.0
 
     st.sidebar.write(f"👤 {st.session_state.user}")
-    menu = ["🏠 Dashboard", "💰 Add Entry", "🤖 AI Chat", "📈 Stock Agent"] # 🆕 സ്റ്റോക്ക് ഏജന്റ് മെനുവിൽ ചേർത്തു
+    menu = ["🏠 Dashboard", "💰 Add Entry", "🤖 AI Chat", "📈 Stock Agent"]
     page = st.sidebar.radio("Menu", menu)
+    
     if st.sidebar.button("Logout"):
-        st.session_state.auth = False; st.rerun()
+        st.session_state.auth = False; st.session_state.user = ""; st.rerun()
 
     if page == "💰 Add Entry":
         st.title("Add Entry 📸 / 🎙️")
-        
         uploaded = st.file_uploader("Upload Receipt", type=["jpg", "png"])
         if uploaded and st.button("Scan Receipt"):
             res = scan_receipt_with_ai(uploaded)
@@ -353,8 +370,6 @@ else:
 
     elif page == "🤖 AI Chat":
         st.title("AI Chat")
-        
-        # Confirmation UI
         if st.session_state.pending_entry:
             st.warning(f"Entry: {st.session_state.pending_entry['item']} - ₹{st.session_state.pending_entry['amount']}. Save?")
             c1, c2 = st.columns(2)
@@ -366,13 +381,12 @@ else:
 
         for msg in st.session_state.ai_chat_history: st.chat_message(msg["role"]).write(msg["content"])
 
-        prompt = st.chat_input("Type or speak...")
+        prompt = st.chat_input("Type...")
         if prompt:
             st.session_state.ai_chat_history.append({"role": "user", "content": prompt})
-            client = Groq(api_key=GROQ_API_KEY)
-            router_sys = 'If user wants to add expense, reply ONLY JSON: {"action":"prepare_entry","item":"Name","amount":10,"category":"Food"}. Else reply with JSON: {"action":"answer","reply":"your text"}'
-            
             try:
+                client = Groq(api_key=GROQ_API_KEY)
+                router_sys = 'If user wants to add expense, reply ONLY JSON: {"action":"prepare_entry","item":"Name","amount":10,"category":"Food"}. Else reply with JSON: {"action":"answer","reply":"your text"}'
                 resp = client.chat.completions.create(model=TEXT_GROQ_MODEL, messages=[{"role": "system", "content": router_sys}, {"role": "user", "content": prompt}])
                 parsed = json.loads(re.search(r"\{.*\}", resp.choices[0].message.content, re.DOTALL).group(0))
                 
@@ -381,9 +395,9 @@ else:
                     st.rerun()
                 else:
                     st.session_state.ai_chat_history.append({"role": "assistant", "content": parsed.get("reply")})
+                    st.rerun()
             except: st.error("AI Error")
 
-    # 🆕 STOCK AGENT PAGE
     elif page == "📈 Stock Agent":
         st.title("📈 AI Stock Market Agent")
         st.write("ഏതെങ്കിലും ഒരു സ്റ്റോക്കിന്റെ സിംബൽ നൽകുക (ഉദാ: AAPL, MSFT, TSLA). AI അതിന്റെ ഡാറ്റ വിശകലനം ചെയ്ത് ഒരു റിപ്പോർട്ട് തരും.")
