@@ -16,7 +16,7 @@ from groq import Groq
 from streamlit_autorefresh import st_autorefresh
 
 # --- 1. CONFIG & SETTINGS ---
-st.set_page_config(page_title="PAICHI AI TRADING v13.1", layout="wide")
+st.set_page_config(page_title="PAICHI AI TRADING v13.2", layout="wide")
 st_autorefresh(interval=60000, key="auto_refresh")
 
 GST = timezone(timedelta(hours=4))
@@ -133,7 +133,19 @@ def set_kill_switch(active: bool):
         os.remove(fname)
 
 
-# --- 3. SESSION & VOLATILITY FILTER ---
+# --- 3. OPTION STRIKE PICKER HELPER (ATM / ITM / OTM) ---
+def compute_option_strikes(spot_price: float, step: int = 50) -> dict:
+    atm = int(round(spot_price / step) * step)
+    return {
+        "atm": atm,
+        "itm_ce": atm - step,
+        "otm_ce": atm + step,
+        "itm_pe": atm + step,
+        "otm_pe": atm - step,
+    }
+
+
+# --- 4. SESSION & VOLATILITY FILTER ---
 def get_market_session_status(now_ist: datetime, atr_val: float, spot_price: float) -> dict:
     t = now_ist.time()
     weekday = now_ist.weekday()
@@ -162,7 +174,7 @@ def get_market_session_status(now_ist: datetime, atr_val: float, spot_price: flo
     return {"status": status, "banner_type": banner_type, "message": msg}
 
 
-# --- 4. PREMIUM FINTECH DESIGN ---
+# --- 5. PREMIUM FINTECH DESIGN ---
 st.markdown("""
     <style>
     @import url('https://fonts.googleapis.com/css2?family=Poppins:wght@400;600;700;800&display=swap');
@@ -218,9 +230,13 @@ if "user" not in st.session_state:
     st.session_state.user = ""
 if "last_entry_plan" not in st.session_state:
     st.session_state.last_entry_plan = None
+if "selected_strike_label" not in st.session_state:
+    st.session_state.selected_strike_label = None
+if "selected_strike_bias" not in st.session_state:
+    st.session_state.selected_strike_bias = "CE"
 
 
-# --- 5. WHATSAPP & INDICATOR ENGINES ---
+# --- 6. WHATSAPP & INDICATOR ENGINES ---
 def send_callmebot_whatsapp(message_text: str) -> bool:
     if not WA_PHONE or not WA_API_KEY:
         return False
@@ -270,7 +286,7 @@ def extract_first_number(text_val, fallback: float) -> float:
     return float(match.group(0)) if match else float(fallback)
 
 
-# --- 6. AI SIGNAL, ENTRY PLAN & MISTAKE REVIEWER ---
+# --- 7. AI SIGNAL, ENTRY PLAN & MISTAKE REVIEWER ---
 def get_ai_trading_signal(asset_name, last_price, rsi, pivot, s1, r1, prev_close, ind):
     if not GROQ_API_KEY:
         return None
@@ -429,7 +445,7 @@ def get_ai_mistake_review(trades_df: pd.DataFrame) -> str:
         return f"AI റിവ്യൂ എടുക്കാൻ കഴിഞ്ഞില്ല: {e}"
 
 
-# --- 7. OPTION CHAIN ANALYSIS ---
+# --- 8. OPTION CHAIN ANALYSIS ---
 @st.cache_data(ttl=60)
 def get_option_chain_data(symbol="NIFTY", spot_price=20000):
     try:
@@ -501,7 +517,7 @@ def display_option_chain(spot_price, symbol="NIFTY"):
     st.plotly_chart(fig, use_container_width=True)
 
 
-# --- 8. MARKET ADVISOR ENGINE ---
+# --- 9. MARKET ADVISOR ENGINE ---
 @st.cache_data(ttl=55)
 def get_market_advisor(selected_symbols: dict) -> list:
     results = []
@@ -581,11 +597,11 @@ def get_market_advisor(selected_symbols: dict) -> list:
     return results
 
 
-# --- 9. MAIN APP ---
+# --- 10. MAIN APP ---
 init_db()
 
 if not st.session_state.auth:
-    st.markdown('<div style="text-align:center; padding-top:50px;"><h1>🔐 PAICHI AI TRADING TERMINAL v13.1</h1></div>', unsafe_allow_html=True)
+    st.markdown('<div style="text-align:center; padding-top:50px;"><h1>🔐 PAICHI AI TRADING TERMINAL v13.2</h1></div>', unsafe_allow_html=True)
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
         u = st.text_input("Username").strip().lower()
@@ -643,7 +659,7 @@ else:
     # --- TOP BANNER & SESSION STATUS ---
     st.markdown(f"""
         <div class="terminal-banner">
-            <span style="font-size:24px; color:#FFD700; font-weight:800;">🚀 PAICHI AI TRADING TERMINAL v13.1</span><br>
+            <span style="font-size:24px; color:#FFD700; font-weight:800;">🚀 PAICHI AI TRADING TERMINAL v13.2</span><br>
             <span style="font-size:13px; color:#E0B0FF;">{nav_page} | 🕒 {ist_now} ({gst_now})</span>
         </div>
     """, unsafe_allow_html=True)
@@ -695,6 +711,9 @@ else:
         chosen_ind = chosen["indicators"]
         hist_df = chosen["history"]
         time_col = "Datetime" if "Datetime" in hist_df.columns else hist_df.columns[0]
+
+        strike_step = 100 if "BANK" in chosen["name"].upper() else 50
+        strikes_info = compute_option_strikes(chosen["price"], step=strike_step)
 
         # =========================================================
         # PAGE 1: LIVE SIGNALS & CHART
@@ -801,9 +820,41 @@ else:
                 """, unsafe_allow_html=True)
 
         # =========================================================
-        # PAGE 3: RISK & OPTION CALCULATOR
+        # PAGE 3: RISK & OPTION CALCULATOR + STRIKE PICKER
         # =========================================================
         elif nav_page == "🧮 Risk & Option Calc":
+            st.subheader("🎯 ATM / ITM / OTM Option Strike Picker (Study Helper)")
+            st.caption(f"Spot Price: `{chosen['price']:,.2f}` | Strike Step: `{strike_step}` pts")
+
+            sp1, sp2, sp3 = st.columns(3)
+            with sp1:
+                st.markdown("**ATM Strikes**")
+                st.write(f"• `{strikes_info['atm']} CE`")
+                st.write(f"• `{strikes_info['atm']} PE`")
+            with sp2:
+                st.markdown("**ITM Strikes (Study)**")
+                st.write(f"• `{strikes_info['itm_ce']} CE`")
+                st.write(f"• `{strikes_info['itm_pe']} PE`")
+            with sp3:
+                st.markdown("**OTM Strikes (Study)**")
+                st.write(f"• `{strikes_info['otm_ce']} CE`")
+                st.write(f"• `{strikes_info['otm_pe']} PE`")
+
+            strike_choices = [
+                f"{strikes_info['atm']} CE",
+                f"{strikes_info['atm']} PE",
+                f"{strikes_info['itm_ce']} CE",
+                f"{strikes_info['itm_pe']} PE",
+                f"{strikes_info['otm_ce']} CE",
+                f"{strikes_info['otm_pe']} PE",
+            ]
+            picked_strike = st.selectbox("Select Strike to Send to Journal", strike_choices)
+            if st.button("📌 Use Selected Strike in Journal"):
+                st.session_state.selected_strike_label = picked_strike
+                st.session_state.selected_strike_bias = "CE" if picked_strike.endswith("CE") else "PE"
+                st.success(f"Selected `{picked_strike}` for Journal! Open '📓 Journal & AI Review' from sidebar.")
+
+            st.markdown("---")
             st.subheader("🧮 Option Strike & Risk Position Calculator (Study Tool)")
             rc1, rc2, rc3, rc4 = st.columns(4)
             with rc1:
@@ -815,14 +866,13 @@ else:
             with rc4:
                 lot_sz = st.number_input("Lot Size (Qty / Lot)", min_value=1, value=NIFTY_LOT_SIZE, step=1)
 
-            atm_strike = int(round(chosen["price"] / 50.0) * 50)
             max_loss_rs = cap_val * (risk_pct / 100.0)
             risk_per_lot = opt_sl_pts * lot_sz
             suggested_lots = max(1, int(math.floor(max_loss_rs / risk_per_lot))) if risk_per_lot > 0 else 1
             suggested_qty = suggested_lots * lot_sz
 
             rk1, rk2, rk3, rk4 = st.columns(4)
-            rk1.metric("ATM Strike", f"{atm_strike} CE / PE")
+            rk1.metric("ATM Strike", f"{strikes_info['atm']} CE / PE")
             rk2.metric("Max Allowed Loss", f"₹{max_loss_rs:,.2f}")
             rk3.metric("Suggested Lots", f"{suggested_lots} Lot")
             rk4.metric("Total Qty", f"{suggested_qty}")
@@ -846,8 +896,11 @@ else:
 
             plan_dict = st.session_state.last_entry_plan or {}
             default_model = str(plan_dict.get("model", "Support / Resistance Study"))
-            default_bias = str(plan_dict.get("option_bias", "CE"))
-            if default_bias not in ["CE", "PE", "WAIT"]:
+            if st.session_state.selected_strike_label:
+                default_model = f"{default_model} | {st.session_state.selected_strike_label}"
+
+            default_bias = st.session_state.selected_strike_bias or str(plan_dict.get("option_bias", "CE"))
+            if default_bias not in ["CE", "PE", "BUY", "SELL"]:
                 default_bias = "CE"
             default_entry = extract_first_number(plan_dict.get("entry"), chosen["price"])
             default_sl = extract_first_number(plan_dict.get("sl"), chosen["sl"])
@@ -855,8 +908,10 @@ else:
 
             with st.form("journal_entry_form", clear_on_submit=True):
                 jf1, jf2, jf3, jf4 = st.columns(4)
-                j_model = jf1.text_input("Setup Model", value=default_model)
-                j_bias = jf2.selectbox("Bias / Side", ["CE", "PE", "BUY", "SELL"], index=0 if default_bias == "CE" else 1)
+                j_model = jf1.text_input("Setup Model / Strike", value=default_model)
+                bias_options = ["CE", "PE", "BUY", "SELL"]
+                bias_idx = bias_options.index(default_bias) if default_bias in bias_options else 0
+                j_bias = jf2.selectbox("Bias / Side", bias_options, index=bias_idx)
                 j_entry = jf3.number_input("Entry Level", min_value=0.01, value=float(default_entry), step=5.0)
                 j_qty = jf4.number_input("Quantity", min_value=1, value=int(NIFTY_LOT_SIZE), step=1)
 
@@ -864,7 +919,7 @@ else:
                 j_sl = jf5.number_input("Stop-Loss", min_value=0.0, value=float(default_sl), step=5.0)
                 j_tgt = jf6.number_input("Target", min_value=0.0, value=float(default_tgt), step=5.0)
                 j_rules = jf7.selectbox("Followed Rules?", ["YES", "NO"])
-                j_notes = jf8.text_input("Study Note", placeholder="e.g. Clean rejection at R1")
+                j_notes = jf8.text_input("Study Note", placeholder="e.g. ATM CE bounce at S1")
 
                 if st.form_submit_button("💾 Log Virtual Trade to Journal"):
                     add_journal_trade(
