@@ -1,11 +1,12 @@
 import json
 import math
 import os
-import random
 import re
 import sqlite3
 import urllib.parse
 from datetime import datetime, time, timedelta, timezone
+import random
+import numpy as np
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -16,7 +17,7 @@ from groq import Groq
 from streamlit_autorefresh import st_autorefresh
 
 # --- 1. CONFIG & SETTINGS ---
-st.set_page_config(page_title="PAICHI AI TRADING v13.1", layout="wide")
+st.set_page_config(page_title="PAICHI AI TRADING v13.0", layout="wide")
 st_autorefresh(interval=60000, key="auto_refresh")
 
 GST = timezone(timedelta(hours=4))
@@ -168,25 +169,25 @@ st.markdown("""
     @import url('https://fonts.googleapis.com/css2?family=Poppins:wght@400;600;700;800&display=swap');
     html, body, [class*="css"] { font-family: 'Poppins', sans-serif !important; }
     .stApp { background: linear-gradient(135deg, #120624, #260947, #0B0F19); color: #fff; }
-    [data-testid="stSidebar"] { background: rgba(10, 12, 24, 0.94) !important; border-right: 1px solid rgba(255, 215, 0, 0.25); }
+    [data-testid="stSidebar"] { background: rgba(10, 12, 24, 0.92) !important; border-right: 1px solid rgba(255, 215, 0, 0.2); }
     .stButton>button {
         background: linear-gradient(135deg, #FFD700, #FF9900);
         color: #000 !important;
         border-radius: 12px;
         font-weight: 700 !important;
         width: 100%;
-        height: 44px;
-        font-size: 14px;
+        height: 46px;
+        font-size: 15px;
         border: none;
-        box-shadow: 0 4px 15px rgba(255, 180, 0, 0.3);
+        box-shadow: 0 4px 15px rgba(255, 180, 0, 0.35);
     }
     .terminal-banner {
         background: linear-gradient(135deg, rgba(255, 215, 0, 0.14), rgba(138, 43, 226, 0.12));
-        padding: 18px;
+        padding: 20px;
         border-radius: 18px;
         border: 1px solid rgba(255, 215, 0, 0.3);
         border-left: 8px solid #FFD700;
-        margin-bottom: 16px;
+        margin-bottom: 18px;
         text-align: center;
     }
     .signal-card {
@@ -414,7 +415,7 @@ def get_ai_mistake_review(trades_df: pd.DataFrame) -> str:
     1) What went well / discipline strength
     2) Main mistake or risk to improve
     3) One concrete rule for the next session
-    Keep it practical and under 120 words.
+    Keep it practical and under 120 words. No financial advice disclaimer needed in body.
     """
     try:
         client = Groq(api_key=GROQ_API_KEY)
@@ -442,15 +443,15 @@ def get_option_chain_data(symbol="NIFTY", spot_price=20000):
         session = requests.Session()
         session.get("https://www.nseindia.com", headers=headers)
         response = session.get(url, headers=headers, timeout=5)
+        
         if response.status_code == 200:
             data = response.json()
             records = data.get("records", {}).get("data", [])
             filtered = [r for r in records if abs(r["strikePrice"] - spot_price) < 500]
-            if filtered:
-                return filtered, "LIVE"
-    except Exception:
+            return filtered, "LIVE"
+    except Exception as e:
         pass
-
+    
     strikes = [int(round(spot_price / 50) * 50) + i * 50 for i in range(-4, 5)]
     demo_data = []
     for strike in strikes:
@@ -459,38 +460,42 @@ def get_option_chain_data(symbol="NIFTY", spot_price=20000):
         demo_data.append({
             "strikePrice": strike,
             "CE": {"openInterest": call_oi, "changeinOpenInterest": random.randint(-5000, 5000)},
-            "PE": {"openInterest": put_oi, "changeinOpenInterest": random.randint(-5000, 5000)},
+            "PE": {"openInterest": put_oi, "changeinOpenInterest": random.randint(-5000, 5000)}
         })
     return demo_data, "SIMULATED"
 
-
 def display_option_chain(spot_price, symbol="NIFTY"):
     st.markdown("### ⛓️ Option Chain Analysis")
+    
     with st.spinner("Loading Option Chain Data..."):
         option_data, source = get_option_chain_data(symbol, spot_price)
-
+        
     if source == "SIMULATED":
         st.caption("⚠️ NSE ഡാറ്റ ലഭ്യമല്ല. ഇത് സിമുലേറ്റ് ചെയ്ത ഡാറ്റയാണ് (പഠന ആവശ്യത്തിന് മാത്രം).")
 
-    chain_rows = [{
-        "Strike": r["strikePrice"],
-        "Call OI": r["CE"]["openInterest"],
-        "Call Chg": r["CE"].get("changeinOpenInterest", 0),
-        "Put OI": r["PE"]["openInterest"],
-        "Put Chg": r["PE"].get("changeinOpenInterest", 0),
-    } for r in option_data]
-
+    chain_rows = []
+    for r in option_data:
+        chain_rows.append({
+            "Strike": r["strikePrice"],
+            "Call OI": r["CE"]["openInterest"],
+            "Call Chg": r["CE"].get("changeinOpenInterest", 0),
+            "Put OI": r["PE"]["openInterest"],
+            "Put Chg": r["PE"].get("changeinOpenInterest", 0)
+        })
+    
     df_chain = pd.DataFrame(chain_rows).sort_values("Strike")
+    
     max_call_oi = df_chain.loc[df_chain["Call OI"].idxmax()]
     max_put_oi = df_chain.loc[df_chain["Put OI"].idxmax()]
-
+    
     c1, c2 = st.columns(2)
     c1.metric("🔴 Major Resistance (Max Call OI)", f"{int(max_call_oi['Strike'])}", f"{int(max_call_oi['Call OI']):,} OI")
     c2.metric("🟢 Major Support (Max Put OI)", f"{int(max_put_oi['Strike'])}", f"{int(max_put_oi['Put OI']):,} OI")
-
+    
     fig = go.Figure()
     fig.add_trace(go.Bar(x=df_chain["Strike"].astype(str), y=df_chain["Call OI"], name="Call OI", marker_color="#FF4B4B"))
     fig.add_trace(go.Bar(x=df_chain["Strike"].astype(str), y=df_chain["Put OI"], name="Put OI", marker_color="#00FF88"))
+    
     fig.update_layout(
         title="Open Interest (OI) Distribution",
         barmode="group",
@@ -585,7 +590,7 @@ def get_market_advisor(selected_symbols: dict) -> list:
 init_db()
 
 if not st.session_state.auth:
-    st.markdown('<div style="text-align:center; padding-top:50px;"><h1>🔐 PAICHI AI TRADING TERMINAL v13.1</h1></div>', unsafe_allow_html=True)
+    st.markdown('<div style="text-align:center; padding-top:50px;"><h1>🔐 PAICHI AI TRADING TERMINAL v13.0</h1></div>', unsafe_allow_html=True)
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
         u = st.text_input("Username").strip().lower()
@@ -604,26 +609,20 @@ else:
     ist_now = now_ist.strftime("%d %b %Y | %I:%M:%S %p IST")
     gst_now = now_gst.strftime("%I:%M %p GST")
 
-    # --- SIDEBAR MENU & CONTROLS ---
-    st.sidebar.markdown(f"### 👤 {curr_user.capitalize()}")
-    nav_page = st.sidebar.radio(
-        "🧭 Navigation",
-        [
-            "📊 Live Signals & Chart",
-            "🤖 AI Entry Agent",
-            "🧮 Risk & Option Calc",
-            "📓 Journal & AI Review",
-        ],
-    )
+    st.markdown(f"""
+        <div class="terminal-banner">
+            <span style="font-size:24px; color:#FFD700; font-weight:800;">🚀 PAICHI AI TRADING TERMINAL v13.0</span><br>
+            <span style="font-size:13px; color:#E0B0FF;">Welcome, {curr_user.capitalize()} | 🕒 {ist_now} ({gst_now})</span>
+        </div>
+    """, unsafe_allow_html=True)
 
-    st.sidebar.markdown("---")
     st.sidebar.subheader("⚙️ Terminal Controls")
     focus_nifty_only = st.sidebar.toggle("🎯 Nifty 50 Focus Mode Only", value=True)
     auto_wa_alerts = st.sidebar.toggle("📲 WhatsApp Signal Alerts", value=True)
 
     kill_locked = get_kill_switch_status()
     if kill_locked:
-        st.sidebar.error("🛑 1-Trade Kill Switch: ACTIVE")
+        st.error("🛑 **DAILY KILL SWITCH ACTIVE:** ഇന്നത്തെ 1 ട്രേഡ് പരിധി പൂർത്തിയായി. പുതിയ അലേർട്ടുകൾ ലോക്ക് ചെയ്തിരിക്കുന്നു.")
         if st.sidebar.button("🔓 Unlock Kill Switch"):
             set_kill_switch(False)
             st.rerun()
@@ -636,17 +635,9 @@ else:
         st.cache_data.clear()
         st.rerun()
 
-    if st.sidebar.button("🚪 Logout"):
+    if st.sidebar.button("Logout"):
         st.session_state.auth = False
         st.rerun()
-
-    # --- TOP BANNER & SESSION STATUS ---
-    st.markdown(f"""
-        <div class="terminal-banner">
-            <span style="font-size:24px; color:#FFD700; font-weight:800;">🚀 PAICHI AI TRADING TERMINAL v13.1</span><br>
-            <span style="font-size:13px; color:#E0B0FF;">{nav_page} | 🕒 {ist_now} ({gst_now})</span>
-        </div>
-    """, unsafe_allow_html=True)
 
     symbols_map = {"Nifty 50": "^NSEI"} if focus_nifty_only else {
         "Nifty 50": "^NSEI",
@@ -687,232 +678,227 @@ else:
                 send_callmebot_whatsapp(auto_msg)
                 save_signal_to_file(asset_name, current_signal)
 
-    if not markets:
-        st.warning("Fetching Live Market Data... മാർക്കറ്റ് അവധി ദിവസമാണെങ്കിൽ അവസാന ക്ലോസിങ് ഡാറ്റ ലോഡ് ആകുന്നതാണ്.")
-    else:
-        selected_chart_asset = st.selectbox("📈 Select Instrument", [m["name"] for m in markets])
+    # --- LIVE DISPLAY ---
+    st.subheader("📊 Live AI Market Signals & Indicators (Study Only)")
+    if markets:
+        cols = st.columns(len(markets))
+        for i, m in enumerate(markets):
+            ind = m["indicators"]
+            with cols[i]:
+                st.markdown(f"""
+                    <div class="signal-card" style="border-color: {m['color']} !important;">
+                        <h3 style="color:#E0B0FF !important; margin-bottom:4px;">{m["name"]}</h3>
+                        <div style="color:{m["color"]} !important; font-size:42px; font-weight:800; line-height:1.1;">{m["icon"]} {m["signal"]}</div>
+                        <div style="color:#FFD700 !important; font-size:32px; font-weight:700; margin:6px 0;">{m["price"]:,.2f} <span style="font-size:15px;">({m["chg_pct"]:+.2f}%)</span></div>
+                        <div>
+                            <span class="level-pill">S1: {m["s1"]:,.1f}</span>
+                            <span class="level-pill">Pivot: {m["pivot"]:,.1f}</span>
+                            <span class="level-pill">R1: {m["r1"]:,.1f}</span>
+                        </div>
+                        <div style="margin-top:6px;">
+                            <span class="level-pill">EMA9: {ind["ema9"]:,.1f}</span>
+                            <span class="level-pill">EMA21: {ind["ema21"]:,.1f}</span>
+                            <span class="level-pill">ATR14: {ind["atr"]:,.1f}</span>
+                            <span class="level-pill">RSI: {m["rsi"]:.1f}</span>
+                        </div>
+                        <div style="margin-top:6px;">
+                            <span class="level-pill" style="color:#FF8080;">🛑 SL: {m["sl"]:,.1f}</span>
+                            <span class="level-pill" style="color:#80FFAA;">🎯 Target: {m["target"]:,.1f}</span>
+                        </div>
+                        <p style="color:#FFD700; font-size:13px; font-style:italic; margin-top:10px;">🧠 {m["reason"]}</p>
+                    </div>
+                """, unsafe_allow_html=True)
+
+        st.markdown("---")
+        selected_chart_asset = st.selectbox("📈 Select Chart & AI Agent Instrument", [m["name"] for m in markets])
         chosen = next((m for m in markets if m["name"] == selected_chart_asset), markets[0])
         chosen_ind = chosen["indicators"]
         hist_df = chosen["history"]
         time_col = "Datetime" if "Datetime" in hist_df.columns else hist_df.columns[0]
 
-        # =========================================================
-        # PAGE 1: LIVE SIGNALS & CHART
-        # =========================================================
-        if nav_page == "📊 Live Signals & Chart":
-            st.subheader("📊 Live AI Market Signals & Indicators (Study Only)")
-            cols = st.columns(len(markets))
-            for i, m in enumerate(markets):
-                ind = m["indicators"]
-                with cols[i]:
-                    st.markdown(f"""
-                        <div class="signal-card" style="border-color: {m['color']} !important;">
-                            <h3 style="color:#E0B0FF !important; margin-bottom:4px;">{m["name"]}</h3>
-                            <div style="color:{m["color"]} !important; font-size:42px; font-weight:800; line-height:1.1;">{m["icon"]} {m["signal"]}</div>
-                            <div style="color:#FFD700 !important; font-size:32px; font-weight:700; margin:6px 0;">{m["price"]:,.2f} <span style="font-size:15px;">({m["chg_pct"]:+.2f}%)</span></div>
-                            <div>
-                                <span class="level-pill">S1: {m["s1"]:,.1f}</span>
-                                <span class="level-pill">Pivot: {m["pivot"]:,.1f}</span>
-                                <span class="level-pill">R1: {m["r1"]:,.1f}</span>
-                            </div>
-                            <div style="margin-top:6px;">
-                                <span class="level-pill">EMA9: {ind["ema9"]:,.1f}</span>
-                                <span class="level-pill">EMA21: {ind["ema21"]:,.1f}</span>
-                                <span class="level-pill">ATR14: {ind["atr"]:,.1f}</span>
-                                <span class="level-pill">RSI: {m["rsi"]:.1f}</span>
-                            </div>
-                            <div style="margin-top:6px;">
-                                <span class="level-pill" style="color:#FF8080;">🛑 SL: {m["sl"]:,.1f}</span>
-                                <span class="level-pill" style="color:#80FFAA;">🎯 Target: {m["target"]:,.1f}</span>
-                            </div>
-                            <p style="color:#FFD700; font-size:13px; font-style:italic; margin-top:10px;">🧠 {m["reason"]}</p>
-                        </div>
-                    """, unsafe_allow_html=True)
+        # --- AI SETUP & ENTRY AGENT ---
+        st.subheader("🤖 AI Setup & Entry Agent (Manual Levels + Indicators)")
+        m_col1, m_col2, m_col3 = st.columns(3)
+        with m_col1:
+            user_sup = st.number_input("Your Chart Support Level", value=round(chosen["s1"], 1), step=5.0)
+        with m_col2:
+            user_res = st.number_input("Your Chart Resistance Level", value=round(chosen["r1"], 1), step=5.0)
+        with m_col3:
+            trade_dir = st.selectbox("Preferred Study View", ["Auto (AI Decide)", "CE / Bullish Setup", "PE / Bearish Setup"])
 
-            fig = go.Figure(data=[
-                go.Candlestick(
-                    x=hist_df[time_col],
-                    open=hist_df["Open"],
-                    high=hist_df["High"],
-                    low=hist_df["Low"],
-                    close=hist_df["Close"],
-                    name=chosen["name"],
+        if st.button("🧠 Generate AI Entry & Model Plan"):
+            with st.spinner("Analyzing indicators, support/resistance & setup model..."):
+                st.session_state.last_entry_plan = get_ai_entry_plan(
+                    asset_name=chosen["name"],
+                    spot_price=chosen["price"],
+                    user_sup=float(user_sup),
+                    user_res=float(user_res),
+                    pivot=chosen["pivot"],
+                    rsi=chosen["rsi"],
+                    ind=chosen_ind,
+                    trade_dir=trade_dir,
                 )
-            ])
-            if "EMA9" in hist_df.columns:
-                fig.add_trace(go.Scatter(x=hist_df[time_col], y=hist_df["EMA9"], mode="lines", name="EMA 9", line=dict(color="#00BFFF", width=1.8)))
-            if "EMA21" in hist_df.columns:
-                fig.add_trace(go.Scatter(x=hist_df[time_col], y=hist_df["EMA21"], mode="lines", name="EMA 21", line=dict(color="#FFA500", width=1.8)))
 
-            fig.add_hline(y=chosen["r1"], line_dash="dash", line_color="#00FF88", annotation_text="R1")
-            fig.add_hline(y=chosen["s1"], line_dash="dash", line_color="#FF4B4B", annotation_text="S1")
-            fig.add_hline(y=chosen["pivot"], line_dash="dot", line_color="#FFD700", annotation_text="Pivot")
+        if st.session_state.last_entry_plan:
+            plan = st.session_state.last_entry_plan
+            st.markdown(f"""
+                <div class="signal-card" style="text-align:left;">
+                    <h3 style="color:#FFD700 !important;">🧠 AI Setup & Entry Plan ({chosen['name']})</h3>
+                    <p><b>Setup Model:</b> {plan.get('model', '-')} | <b>Option Bias:</b> {plan.get('option_bias', '-')}</p>
+                    <p><b>Practice Entry Zone:</b> <code>{plan.get('entry', '-')}</code></p>
+                    <p><b>Stop-Loss (SL):</b> <code>{plan.get('sl', '-')}</code> | <b>Target:</b> <code>{plan.get('target', '-')}</code></p>
+                    <p style="color:#E0B0FF;"><b>Study Checklist:</b> {plan.get('checklist', '-')}</p>
+                </div>
+            """, unsafe_allow_html=True)
 
-            fig.update_layout(
-                title=f"{chosen['name']} 5-Min Chart (EMA 9/21 + Pivot/S1/R1)",
-                xaxis_rangeslider_visible=False,
-                template="plotly_dark",
-                height=420,
-                margin=dict(l=10, r=10, t=40, b=10),
+        # --- CHART ---
+        fig = go.Figure(data=[
+            go.Candlestick(
+                x=hist_df[time_col],
+                open=hist_df["Open"],
+                high=hist_df["High"],
+                low=hist_df["Low"],
+                close=hist_df["Close"],
+                name=chosen["name"],
             )
-            st.plotly_chart(fig, use_container_width=True)
+        ])
+        if "EMA9" in hist_df.columns:
+            fig.add_trace(go.Scatter(x=hist_df[time_col], y=hist_df["EMA9"], mode="lines", name="EMA 9", line=dict(color="#00BFFF", width=1.8)))
+        if "EMA21" in hist_df.columns:
+            fig.add_trace(go.Scatter(x=hist_df[time_col], y=hist_df["EMA21"], mode="lines", name="EMA 21", line=dict(color="#FFA500", width=1.8)))
 
-            if chosen["name"] == "Nifty 50":
-                display_option_chain(chosen["price"], symbol="NIFTY")
-            elif chosen["name"] == "Bank Nifty":
-                display_option_chain(chosen["price"], symbol="BANKNIFTY")
+        fig.add_hline(y=float(user_res), line_dash="dash", line_color="#00FF88", annotation_text="Your Resistance")
+        fig.add_hline(y=float(user_sup), line_dash="dash", line_color="#FF4B4B", annotation_text="Your Support")
+        fig.add_hline(y=chosen["pivot"], line_dash="dot", line_color="#FFD700", annotation_text="Pivot")
 
-        # =========================================================
-        # PAGE 2: AI ENTRY AGENT
-        # =========================================================
-        elif nav_page == "🤖 AI Entry Agent":
-            st.subheader("🤖 AI Setup & Entry Agent (Manual Levels + Indicators)")
-            m_col1, m_col2, m_col3 = st.columns(3)
-            with m_col1:
-                user_sup = st.number_input("Your Chart Support Level", value=round(chosen["s1"], 1), step=5.0)
-            with m_col2:
-                user_res = st.number_input("Your Chart Resistance Level", value=round(chosen["r1"], 1), step=5.0)
-            with m_col3:
-                trade_dir = st.selectbox("Preferred Study View", ["Auto (AI Decide)", "CE / Bullish Setup", "PE / Bearish Setup"])
+        fig.update_layout(
+            title=f"{chosen['name']} 5-Min Chart (EMA 9/21 + Support/Resistance)",
+            xaxis_rangeslider_visible=False,
+            template="plotly_dark",
+            height=420,
+            margin=dict(l=10, r=10, t=40, b=10),
+        )
+        st.plotly_chart(fig, use_container_width=True)
 
-            if st.button("🧠 Generate AI Entry & Model Plan"):
-                with st.spinner("Analyzing indicators, support/resistance & setup model..."):
-                    st.session_state.last_entry_plan = get_ai_entry_plan(
-                        asset_name=chosen["name"],
-                        spot_price=chosen["price"],
-                        user_sup=float(user_sup),
-                        user_res=float(user_res),
-                        pivot=chosen["pivot"],
-                        rsi=chosen["rsi"],
-                        ind=chosen_ind,
-                        trade_dir=trade_dir,
-                    )
+        # 🆕 Option Chain Analysis ഇവിടെ വിളിക്കുക
+        if chosen["name"] == "Nifty 50":
+            display_option_chain(chosen["price"], symbol="NIFTY")
+        elif chosen["name"] == "Bank Nifty":
+            display_option_chain(chosen["price"], symbol="BANKNIFTY")
 
-            if st.session_state.last_entry_plan:
-                plan = st.session_state.last_entry_plan
-                st.markdown(f"""
-                    <div class="signal-card" style="text-align:left;">
-                        <h3 style="color:#FFD700 !important;">🧠 AI Setup & Entry Plan ({chosen['name']})</h3>
-                        <p><b>Setup Model:</b> {plan.get('model', '-')} | <b>Option Bias:</b> {plan.get('option_bias', '-')}</p>
-                        <p><b>Practice Entry Zone:</b> <code>{plan.get('entry', '-')}</code></p>
-                        <p><b>Stop-Loss (SL):</b> <code>{plan.get('sl', '-')}</code> | <b>Target:</b> <code>{plan.get('target', '-')}</code></p>
-                        <p style="color:#E0B0FF;"><b>Study Checklist:</b> {plan.get('checklist', '-')}</p>
-                    </div>
-                """, unsafe_allow_html=True)
+        # --- OPTION STRIKE & POSITION RISK CALCULATOR ---
+        st.markdown("---")
+        st.subheader("🧮 Option Strike & Risk Position Calculator (Study Tool)")
+        rc1, rc2, rc3, rc4 = st.columns(4)
+        with rc1:
+            cap_val = st.number_input("Virtual Capital (₹)", min_value=1000.0, value=100000.0, step=5000.0)
+        with rc2:
+            risk_pct = st.number_input("Max Risk per Trade (%)", min_value=0.2, max_value=10.0, value=1.0, step=0.2)
+        with rc3:
+            opt_sl_pts = st.number_input("Option SL Points", min_value=2.0, value=15.0, step=1.0)
+        with rc4:
+            lot_sz = st.number_input("Lot Size (Qty / Lot)", min_value=1, value=NIFTY_LOT_SIZE, step=1)
 
-        # =========================================================
-        # PAGE 3: RISK & OPTION CALCULATOR
-        # =========================================================
-        elif nav_page == "🧮 Risk & Option Calc":
-            st.subheader("🧮 Option Strike & Risk Position Calculator (Study Tool)")
-            rc1, rc2, rc3, rc4 = st.columns(4)
-            with rc1:
-                cap_val = st.number_input("Virtual Capital (₹)", min_value=1000.0, value=100000.0, step=5000.0)
-            with rc2:
-                risk_pct = st.number_input("Max Risk per Trade (%)", min_value=0.2, max_value=10.0, value=1.0, step=0.2)
-            with rc3:
-                opt_sl_pts = st.number_input("Option SL Points", min_value=2.0, value=15.0, step=1.0)
-            with rc4:
-                lot_sz = st.number_input("Lot Size (Qty / Lot)", min_value=1, value=NIFTY_LOT_SIZE, step=1)
+        atm_strike = int(round(chosen["price"] / 50.0) * 50)
+        max_loss_rs = cap_val * (risk_pct / 100.0)
+        risk_per_lot = opt_sl_pts * lot_sz
+        suggested_lots = max(1, int(math.floor(max_loss_rs / risk_per_lot))) if risk_per_lot > 0 else 1
+        suggested_qty = suggested_lots * lot_sz
 
-            atm_strike = int(round(chosen["price"] / 50.0) * 50)
-            max_loss_rs = cap_val * (risk_pct / 100.0)
-            risk_per_lot = opt_sl_pts * lot_sz
-            suggested_lots = max(1, int(math.floor(max_loss_rs / risk_per_lot))) if risk_per_lot > 0 else 1
-            suggested_qty = suggested_lots * lot_sz
+        rk1, rk2, rk3, rk4 = st.columns(4)
+        rk1.metric("ATM Strike", f"{atm_strike} CE / PE")
+        rk2.metric("Max Allowed Loss", f"₹{max_loss_rs:,.2f}")
+        rk3.metric("Suggested Lots", f"{suggested_lots} Lot")
+        rk4.metric("Total Qty", f"{suggested_qty}")
 
-            rk1, rk2, rk3, rk4 = st.columns(4)
-            rk1.metric("ATM Strike", f"{atm_strike} CE / PE")
-            rk2.metric("Max Allowed Loss", f"₹{max_loss_rs:,.2f}")
-            rk3.metric("Suggested Lots", f"{suggested_lots} Lot")
-            rk4.metric("Total Qty", f"{suggested_qty}")
+        # --- PRE-TRADE DISCIPLINE CHECKLIST & VIRTUAL JOURNAL ---
+        st.markdown("---")
+        st.subheader("✅ Pre-Trade Discipline Checklist & Virtual Journal")
+        c1, c2, c3, c4 = st.columns(4)
+        chk1 = c1.checkbox("Support/Resistance മാർക്ക് ചെയ്തു")
+        chk2 = c2.checkbox("Stop-Loss മുൻകൂട്ടി നിശ്ചയിച്ചു")
+        chk3 = c3.checkbox("ഇന്നത്തെ 1-ട്രേഡ് പരിധി പാലിക്കുന്നു")
+        chk4 = c4.checkbox("FOMO / Revenge ട്രേഡ് അല്ല")
+        all_checked = chk1 and chk2 and chk3 and chk4
 
-        # =========================================================
-        # PAGE 4: JOURNAL & AI REVIEW
-        # =========================================================
-        elif nav_page == "📓 Journal & AI Review":
-            st.subheader("✅ Pre-Trade Discipline Checklist & Virtual Journal")
-            c1, c2, c3, c4 = st.columns(4)
-            chk1 = c1.checkbox("Support/Resistance മാർക്ക് ചെയ്തു")
-            chk2 = c2.checkbox("Stop-Loss മുൻകൂട്ടി നിശ്ചയിച്ചു")
-            chk3 = c3.checkbox("ഇന്നത്തെ 1-ട്രേഡ് പരിധി പാലിക്കുന്നു")
-            chk4 = c4.checkbox("FOMO / Revenge ട്രേഡ് അല്ല")
-            all_checked = chk1 and chk2 and chk3 and chk4
+        if all_checked:
+            st.success("🟢 Discipline Checklist Complete: പ്രാക്ടീസ് ട്രേഡ് രേഖപ്പെടുത്താൻ തയ്യാറാണ്.")
+        else:
+            st.warning("🟡 4 ചെക്ക്‌ബോക്സുകളും പൂർത്തിയാക്കിയാൽ അച്ചടക്കം കൂടുതൽ ഉറപ്പാക്കാം.")
 
-            if all_checked:
-                st.success("🟢 Discipline Checklist Complete: പ്രാക്ടീസ് ട്രേഡ് രേഖപ്പെടുത്താൻ തയ്യാറാണ്.")
-            else:
-                st.warning("🟡 4 ചെക്ക്‌ബോക്സുകളും പൂർത്തിയാക്കിയാൽ അച്ചടക്കം കൂടുതൽ ഉറപ്പാക്കാം.")
+        plan_dict = st.session_state.last_entry_plan or {}
+        default_model = str(plan_dict.get("model", "Support / Resistance Study"))
+        default_bias = str(plan_dict.get("option_bias", "CE"))
+        if default_bias not in ["CE", "PE", "WAIT"]:
+            default_bias = "CE"
+        default_entry = extract_first_number(plan_dict.get("entry"), chosen["price"])
+        default_sl = extract_first_number(plan_dict.get("sl"), chosen["sl"])
+        default_tgt = extract_first_number(plan_dict.get("target"), chosen["target"])
 
-            plan_dict = st.session_state.last_entry_plan or {}
-            default_model = str(plan_dict.get("model", "Support / Resistance Study"))
-            default_bias = str(plan_dict.get("option_bias", "CE"))
-            if default_bias not in ["CE", "PE", "WAIT"]:
-                default_bias = "CE"
-            default_entry = extract_first_number(plan_dict.get("entry"), chosen["price"])
-            default_sl = extract_first_number(plan_dict.get("sl"), chosen["sl"])
-            default_tgt = extract_first_number(plan_dict.get("target"), chosen["target"])
+        with st.form("journal_entry_form", clear_on_submit=True):
+            jf1, jf2, jf3, jf4 = st.columns(4)
+            j_model = jf1.text_input("Setup Model", value=default_model)
+            j_bias = jf2.selectbox("Bias / Side", ["CE", "PE", "BUY", "SELL"], index=0 if default_bias == "CE" else 1)
+            j_entry = jf3.number_input("Entry Level", min_value=0.01, value=float(default_entry), step=5.0)
+            j_qty = jf4.number_input("Quantity", min_value=1, value=int(suggested_qty), step=1)
 
-            with st.form("journal_entry_form", clear_on_submit=True):
-                jf1, jf2, jf3, jf4 = st.columns(4)
-                j_model = jf1.text_input("Setup Model", value=default_model)
-                j_bias = jf2.selectbox("Bias / Side", ["CE", "PE", "BUY", "SELL"], index=0 if default_bias == "CE" else 1)
-                j_entry = jf3.number_input("Entry Level", min_value=0.01, value=float(default_entry), step=5.0)
-                j_qty = jf4.number_input("Quantity", min_value=1, value=int(NIFTY_LOT_SIZE), step=1)
+            jf5, jf6, jf7, jf8 = st.columns(4)
+            j_sl = jf5.number_input("Stop-Loss", min_value=0.0, value=float(default_sl), step=5.0)
+            j_tgt = jf6.number_input("Target", min_value=0.0, value=float(default_tgt), step=5.0)
+            j_rules = jf7.selectbox("Followed Rules?", ["YES", "NO"])
+            j_notes = jf8.text_input("Study Note", placeholder="e.g. Clean rejection at R1")
 
-                jf5, jf6, jf7, jf8 = st.columns(4)
-                j_sl = jf5.number_input("Stop-Loss", min_value=0.0, value=float(default_sl), step=5.0)
-                j_tgt = jf6.number_input("Target", min_value=0.0, value=float(default_tgt), step=5.0)
-                j_rules = jf7.selectbox("Followed Rules?", ["YES", "NO"])
-                j_notes = jf8.text_input("Study Note", placeholder="e.g. Clean rejection at R1")
+            if st.form_submit_button("💾 Log Virtual Trade to Journal"):
+                add_journal_trade(
+                    user_name=curr_user,
+                    asset=chosen["name"],
+                    setup_model=j_model.strip() or "Study Setup",
+                    option_bias=j_bias,
+                    entry_price=float(j_entry),
+                    sl_price=float(j_sl),
+                    target_price=float(j_tgt),
+                    qty=int(j_qty),
+                    followed_rules=j_rules,
+                    notes=j_notes.strip(),
+                )
+                st.success("Virtual trade logged in journal!")
+                st.rerun()
 
-                if st.form_submit_button("💾 Log Virtual Trade to Journal"):
-                    add_journal_trade(
-                        user_name=curr_user,
-                        asset=chosen["name"],
-                        setup_model=j_model.strip() or "Study Setup",
-                        option_bias=j_bias,
-                        entry_price=float(j_entry),
-                        sl_price=float(j_sl),
-                        target_price=float(j_tgt),
-                        qty=int(j_qty),
-                        followed_rules=j_rules,
-                        notes=j_notes.strip(),
-                    )
-                    st.success("Virtual trade logged in journal!")
-                    st.rerun()
+        j_df = get_journal_df()
+        if not j_df.empty:
+            closed_j = j_df[j_df["status"] == "CLOSED"]
+            total_pnl = float(closed_j["pnl"].sum()) if not closed_j.empty else 0.0
+            win_rate = (float((closed_j["pnl"] > 0).sum()) / len(closed_j) * 100) if not closed_j.empty else 0.0
+            rule_comp = float((j_df["followed_rules"] == "YES").sum()) / len(j_df) * 100
 
-            j_df = get_journal_df()
-            if not j_df.empty:
-                closed_j = j_df[j_df["status"] == "CLOSED"]
-                total_pnl = float(closed_j["pnl"].sum()) if not closed_j.empty else 0.0
-                win_rate = (float((closed_j["pnl"] > 0).sum()) / len(closed_j) * 100) if not closed_j.empty else 0.0
-                rule_comp = float((j_df["followed_rules"] == "YES").sum()) / len(j_df) * 100
+            jm1, jm2, jm3, jm4 = st.columns(4)
+            jm1.metric("Total Journal Trades", f"{len(j_df)}")
+            jm2.metric("Realized P&L", f"₹{total_pnl:,.2f}")
+            jm3.metric("Win Rate", f"{win_rate:.1f}%")
+            jm4.metric("Rule Discipline", f"{rule_comp:.0f}%")
 
-                jm1, jm2, jm3, jm4 = st.columns(4)
-                jm1.metric("Total Journal Trades", f"{len(j_df)}")
-                jm2.metric("Realized P&L", f"₹{total_pnl:,.2f}")
-                jm3.metric("Win Rate", f"{win_rate:.1f}%")
-                jm4.metric("Rule Discipline", f"{rule_comp:.0f}%")
+            open_j = j_df[j_df["status"] == "OPEN"]
+            if not open_j.empty:
+                st.markdown("#### 🟢 Open Journal Trades (Close ചെയ്യാൻ Exit Price നൽകുക)")
+                for _, r in open_j.iterrows():
+                    oc1, oc2, oc3, oc4 = st.columns([2.6, 1.5, 1.5, 1.4])
+                    oc1.write(f"**#{r['id']} {r['asset']} ({r['option_bias']})** | Entry: `{r['entry_price']}` x `{r['qty']}` | {r['setup_model']}")
+                    ex_val = oc2.number_input("Exit Price", min_value=0.01, value=float(r["entry_price"]), step=5.0, key=f"j_exit_{r['id']}")
+                    oc3.caption(f"SL: `{r['sl_price']}` | Tgt: `{r['target_price']}`")
+                    if oc4.button("✅ Close", key=f"j_close_{r['id']}"):
+                        p_val = close_journal_trade(int(r["id"]), float(ex_val))
+                        st.success(f"Trade #{r['id']} closed | P&L: ₹{p_val:,.2f}")
+                        st.rerun()
 
-                open_j = j_df[j_df["status"] == "OPEN"]
-                if not open_j.empty:
-                    st.markdown("#### 🟢 Open Journal Trades (Close ചെയ്യാൻ Exit Price നൽകുക)")
-                    for _, r in open_j.iterrows():
-                        oc1, oc2, oc3, oc4 = st.columns([2.6, 1.5, 1.5, 1.4])
-                        oc1.write(f"**#{r['id']} {r['asset']} ({r['option_bias']})** | Entry: `{r['entry_price']}` x `{r['qty']}` | {r['setup_model']}")
-                        ex_val = oc2.number_input("Exit Price", min_value=0.01, value=float(r["entry_price"]), step=5.0, key=f"j_exit_{r['id']}")
-                        oc3.caption(f"SL: `{r['sl_price']}` | Tgt: `{r['target_price']}`")
-                        if oc4.button("✅ Close", key=f"j_close_{r['id']}"):
-                            p_val = close_journal_trade(int(r["id"]), float(ex_val))
-                            st.success(f"Trade #{r['id']} closed | P&L: ₹{p_val:,.2f}")
-                            st.rerun()
+            st.dataframe(j_df, use_container_width=True)
 
-                st.dataframe(j_df, use_container_width=True)
+        # --- AI END-OF-DAY MISTAKE REVIEWER ---
+        st.markdown("---")
+        st.subheader("📝 AI End-of-Day Mistake & Discipline Reviewer")
+        if st.button("🔍 Generate AI Journal & Mistake Review"):
+            with st.spinner("Reviewing your journal trades & discipline..."):
+                review_md = get_ai_mistake_review(j_df)
+            st.markdown(review_md)
 
-            st.markdown("---")
-            st.subheader("📝 AI End-of-Day Mistake & Discipline Reviewer")
-            if st.button("🔍 Generate AI Journal & Mistake Review"):
-                with st.spinner("Reviewing your journal trades & discipline..."):
-                    review_md = get_ai_mistake_review(j_df)
-                st.markdown(review_md)
+    else:
+        st.warning("Fetching Live Market Data... മാർക്കറ്റ് അവധി ദിവസമാണെങ്കിൽ അവസാന ക്ലോസിങ് ഡാറ്റ ലോഡ് ആകുന്നതാണ്.")
