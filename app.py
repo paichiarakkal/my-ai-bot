@@ -7,7 +7,6 @@ import urllib.parse
 from datetime import datetime, time, timedelta, timezone
 import random
 import numpy as np
-
 import pandas as pd
 import plotly.graph_objects as go
 import requests
