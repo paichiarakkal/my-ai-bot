@@ -5,8 +5,7 @@ import re
 import sqlite3
 import urllib.parse
 from datetime import datetime, time, timedelta, timezone
-import random
-import numpy as np
+
 import pandas as pd
 import plotly.graph_objects as go
 import requests
@@ -16,12 +15,12 @@ from groq import Groq
 from streamlit_autorefresh import st_autorefresh
 
 # --- 1. CONFIG & SETTINGS ---
-st.set_page_config(page_title="PAICHI AI TRADING v13.0", layout="wide")
+st.set_page_config(page_title="PAICHI AI TRADING v12.0", layout="wide")
 st_autorefresh(interval=60000, key="auto_refresh")
 
 GST = timezone(timedelta(hours=4))
 IST = timezone(timedelta(hours=5, minutes=30))
-DB_FILE = "paichi_terminal_v13.db"
+DB_FILE = "paichi_terminal_v12.db"
 NIFTY_LOT_SIZE = 75
 
 WA_PHONE = st.secrets.get("WA_PHONE", "971551347989")
@@ -136,7 +135,7 @@ def set_kill_switch(active: bool):
 # --- 3. SESSION & VOLATILITY FILTER ---
 def get_market_session_status(now_ist: datetime, atr_val: float, spot_price: float) -> dict:
     t = now_ist.time()
-    weekday = now_ist.weekday()
+    weekday = now_ist.weekday()  # 0=Mon .. 6=Sun
     atr_pct = (atr_val / spot_price * 100) if spot_price > 0 else 0.0
 
     if weekday >= 5:
@@ -429,83 +428,6 @@ def get_ai_mistake_review(trades_df: pd.DataFrame) -> str:
         return f"AI റിവ്യൂ എടുക്കാൻ കഴിഞ്ഞില്ല: {e}"
 
 
-# --- 7. OPTION CHAIN ANALYSIS ---
-@st.cache_data(ttl=60)
-def get_option_chain_data(symbol="NIFTY", spot_price=20000):
-    try:
-        url = f"https://www.nseindia.com/api/option-chain-indices?symbol={symbol}"
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-            "Accept-Language": "en-US,en;q=0.9",
-            "Accept-Encoding": "gzip, deflate, br",
-        }
-        session = requests.Session()
-        session.get("https://www.nseindia.com", headers=headers)
-        response = session.get(url, headers=headers, timeout=5)
-        
-        if response.status_code == 200:
-            data = response.json()
-            records = data.get("records", {}).get("data", [])
-            filtered = [r for r in records if abs(r["strikePrice"] - spot_price) < 500]
-            return filtered, "LIVE"
-    except Exception as e:
-        pass
-    
-    strikes = [int(round(spot_price / 50) * 50) + i * 50 for i in range(-4, 5)]
-    demo_data = []
-    for strike in strikes:
-        call_oi = max(1000, int(50000 - abs(strike - spot_price) * 100)) + random.randint(-500, 500)
-        put_oi = max(1000, int(50000 - abs(strike - spot_price) * 100)) + random.randint(-500, 500)
-        demo_data.append({
-            "strikePrice": strike,
-            "CE": {"openInterest": call_oi, "changeinOpenInterest": random.randint(-5000, 5000)},
-            "PE": {"openInterest": put_oi, "changeinOpenInterest": random.randint(-5000, 5000)}
-        })
-    return demo_data, "SIMULATED"
-
-def display_option_chain(spot_price, symbol="NIFTY"):
-    st.markdown("### ⛓️ Option Chain Analysis")
-    
-    with st.spinner("Loading Option Chain Data..."):
-        option_data, source = get_option_chain_data(symbol, spot_price)
-        
-    if source == "SIMULATED":
-        st.caption("⚠️ NSE ഡാറ്റ ലഭ്യമല്ല. ഇത് സിമുലേറ്റ് ചെയ്ത ഡാറ്റയാണ് (പഠന ആവശ്യത്തിന് മാത്രം).")
-
-    chain_rows = []
-    for r in option_data:
-        chain_rows.append({
-            "Strike": r["strikePrice"],
-            "Call OI": r["CE"]["openInterest"],
-            "Call Chg": r["CE"].get("changeinOpenInterest", 0),
-            "Put OI": r["PE"]["openInterest"],
-            "Put Chg": r["PE"].get("changeinOpenInterest", 0)
-        })
-    
-    df_chain = pd.DataFrame(chain_rows).sort_values("Strike")
-    
-    max_call_oi = df_chain.loc[df_chain["Call OI"].idxmax()]
-    max_put_oi = df_chain.loc[df_chain["Put OI"].idxmax()]
-    
-    c1, c2 = st.columns(2)
-    c1.metric("🔴 Major Resistance (Max Call OI)", f"{int(max_call_oi['Strike'])}", f"{int(max_call_oi['Call OI']):,} OI")
-    c2.metric("🟢 Major Support (Max Put OI)", f"{int(max_put_oi['Strike'])}", f"{int(max_put_oi['Put OI']):,} OI")
-    
-    fig = go.Figure()
-    fig.add_trace(go.Bar(x=df_chain["Strike"].astype(str), y=df_chain["Call OI"], name="Call OI", marker_color="#FF4B4B"))
-    fig.add_trace(go.Bar(x=df_chain["Strike"].astype(str), y=df_chain["Put OI"], name="Put OI", marker_color="#00FF88"))
-    
-    fig.update_layout(
-        title="Open Interest (OI) Distribution",
-        barmode="group",
-        template="plotly_dark",
-        height=300,
-        margin=dict(l=10, r=10, t=40, b=10),
-    )
-    st.plotly_chart(fig, use_container_width=True)
-
-
-# --- 8. MARKET ADVISOR ENGINE ---
 @st.cache_data(ttl=55)
 def get_market_advisor(selected_symbols: dict) -> list:
     results = []
@@ -585,11 +507,11 @@ def get_market_advisor(selected_symbols: dict) -> list:
     return results
 
 
-# --- 9. MAIN APP ---
+# --- 7. MAIN APP ---
 init_db()
 
 if not st.session_state.auth:
-    st.markdown('<div style="text-align:center; padding-top:50px;"><h1>🔐 PAICHI AI TRADING TERMINAL v13.0</h1></div>', unsafe_allow_html=True)
+    st.markdown('<div style="text-align:center; padding-top:50px;"><h1>🔐 PAICHI AI TRADING TERMINAL v12.0</h1></div>', unsafe_allow_html=True)
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
         u = st.text_input("Username").strip().lower()
@@ -610,11 +532,12 @@ else:
 
     st.markdown(f"""
         <div class="terminal-banner">
-            <span style="font-size:24px; color:#FFD700; font-weight:800;">🚀 PAICHI AI TRADING TERMINAL v13.0</span><br>
+            <span style="font-size:24px; color:#FFD700; font-weight:800;">🚀 PAICHI AI TRADING TERMINAL v12.0</span><br>
             <span style="font-size:13px; color:#E0B0FF;">Welcome, {curr_user.capitalize()} | 🕒 {ist_now} ({gst_now})</span>
         </div>
     """, unsafe_allow_html=True)
 
+    # Sidebar Controls
     st.sidebar.subheader("⚙️ Terminal Controls")
     focus_nifty_only = st.sidebar.toggle("🎯 Nifty 50 Focus Mode Only", value=True)
     auto_wa_alerts = st.sidebar.toggle("📲 WhatsApp Signal Alerts", value=True)
@@ -779,12 +702,6 @@ else:
         )
         st.plotly_chart(fig, use_container_width=True)
 
-        # 🆕 Option Chain Analysis ഇവിടെ വിളിക്കുക
-        if chosen["name"] == "Nifty 50":
-            display_option_chain(chosen["price"], symbol="NIFTY")
-        elif chosen["name"] == "Bank Nifty":
-            display_option_chain(chosen["price"], symbol="BANKNIFTY")
-
         # --- OPTION STRIKE & POSITION RISK CALCULATOR ---
         st.markdown("---")
         st.subheader("🧮 Option Strike & Risk Position Calculator (Study Tool)")
@@ -900,4 +817,4 @@ else:
             st.markdown(review_md)
 
     else:
-        st.warning("Fetching Live Market Data... മാർക്കറ്റ് അവധി ദിവസമാണെങ്കിൽ അവസാന ക്ലോസിങ് ഡാറ്റ ലോഡ് ആകുന്നതാണ്.") 
+        st.warning("Fetching Live Market Data... മാർക്കറ്റ് അവധി ദിവസമാണെങ്കിൽ അവസാന ക്ലോസിങ് ഡാറ്റ ലോഡ് ആകുന്നതാണ്.")
