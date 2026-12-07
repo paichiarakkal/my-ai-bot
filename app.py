@@ -282,7 +282,7 @@ def get_ai_trading_signal(asset_name, last_price, rsi, pivot, s1, r1, prev_close
     - Pivot: {pivot:.2f} | S1: {s1:.2f} | R1: {r1:.2f}
     - RSI (14): {rsi:.1f} | {trend_txt} | EMA9: {ind['ema9']:.2f} | EMA21: {ind['ema21']:.2f} | ATR14: {ind['atr']:.1f}
 
-    Decide signal: "BUY", "SELL", or "WAIT" (choose WAIT if sideways or unclear).
+    Decide signal: "BUY", "SELL", or "WAIT" (choose WAIT if sideways, unclear, or RSI > 78 overbought).
     Suggest realistic Stop-Loss (sl) and Target (target).
     Return ONLY valid JSON (no markdown):
     {{"signal": "WAIT", "sl": {s1:.2f}, "target": {r1:.2f}, "reason": "Short reason in Malayalam (max 12 words)"}}
@@ -631,6 +631,11 @@ else:
                     </div>
                 """, unsafe_allow_html=True)
 
+                if m["rsi"] >= 75:
+                    st.warning(f"⚠️ Overbought Caution (RSI: {m['rsi']:.1f}) — Pullback / Profit booking സാധ്യത ശ്രദ്ധിക്കുക.")
+                elif m["rsi"] <= 25:
+                    st.warning(f"⚠️ Oversold Caution (RSI: {m['rsi']:.1f}) — Bounce സാധ്യത ശ്രദ്ധിക്കുക.")
+
         st.markdown("---")
         selected_chart_asset = st.selectbox("📈 Select Chart & AI Agent Instrument", [m["name"] for m in markets])
         chosen = next((m for m in markets if m["name"] == selected_chart_asset), markets[0])
@@ -673,7 +678,8 @@ else:
                 </div>
             """, unsafe_allow_html=True)
 
-        # --- CHART ---
+        # --- CLEAN 5-MIN CHART (NO OVERLAP) ---
+        st.subheader(f"📉 {chosen['name']} 5-Min Chart (EMA 9/21 + S/R)")
         fig = go.Figure(data=[
             go.Candlestick(
                 x=hist_df[time_col],
@@ -689,16 +695,17 @@ else:
         if "EMA21" in hist_df.columns:
             fig.add_trace(go.Scatter(x=hist_df[time_col], y=hist_df["EMA21"], mode="lines", name="EMA 21", line=dict(color="#FFA500", width=1.8)))
 
-        fig.add_hline(y=float(user_res), line_dash="dash", line_color="#00FF88", annotation_text="Your Resistance")
-        fig.add_hline(y=float(user_sup), line_dash="dash", line_color="#FF4B4B", annotation_text="Your Support")
-        fig.add_hline(y=chosen["pivot"], line_dash="dot", line_color="#FFD700", annotation_text="Pivot")
+        fig.add_hline(y=float(user_res), line_dash="dash", line_color="#00FF88", annotation_text="Res", annotation_position="top left")
+        fig.add_hline(y=float(user_sup), line_dash="dash", line_color="#FF4B4B", annotation_text="Sup", annotation_position="bottom left")
+        fig.add_hline(y=chosen["pivot"], line_dash="dot", line_color="#FFD700", annotation_text="Pivot", annotation_position="top right")
 
         fig.update_layout(
-            title=f"{chosen['name']} 5-Min Chart (EMA 9/21 + Support/Resistance)",
             xaxis_rangeslider_visible=False,
             template="plotly_dark",
-            height=420,
-            margin=dict(l=10, r=10, t=40, b=10),
+            height=410,
+            margin=dict(l=10, r=10, t=42, b=12),
+            yaxis=dict(tickformat=".2f", autorange=True),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0, font=dict(size=11)),
         )
         st.plotly_chart(fig, use_container_width=True)
 
