@@ -18,12 +18,12 @@ from groq import Groq
 from streamlit_autorefresh import st_autorefresh
 
 # --- 1. CONFIG & SETTINGS ---
-st.set_page_config(page_title="PAICHI AI TRADING v15.0", layout="wide")
+st.set_page_config(page_title="PAICHI AI TRADING v16.0", layout="wide")
 st_autorefresh(interval=60000, key="auto_refresh")
 
 GST = timezone(timedelta(hours=4))
 IST = timezone(timedelta(hours=5, minutes=30))
-DB_FILE = "paichi_terminal_v15.db"
+DB_FILE = "paichi_terminal_v16.db"
 NIFTY_LOT_SIZE = 75
 
 WA_PHONE = st.secrets.get("WA_PHONE", "971551347989")
@@ -528,42 +528,60 @@ def get_ai_mistake_review(trades_df: pd.DataFrame) -> str:
 
 def run_ai_trading_team(asset_name, price, rsi, ind, news_sentiment):
     if not GROQ_API_KEY:
-        return {"final_decision": "WAIT", "reason": "API Key Missing."}
+        return {"final_decision": "WAIT", "reason": "API Key Missing.", "analyst": "No API Key", "risk": "No API Key"}
 
     client = Groq(api_key=GROQ_API_KEY)
     
-    # 1. Analyst Agent
-    analyst_prompt = f"Analyze {asset_name} at price {price:.2f}. RSI is {rsi:.1f}. EMA9 is {ind['ema9']:.2f} and EMA21 is {ind['ema21']:.2f}. Give a 1-sentence technical trend view in Malayalam."
-    analyst_view = client.chat.completions.create(model=TEXT_GROQ_MODEL, messages=[{"role":"user", "content": analyst_prompt}], max_tokens=60).choices[0].message.content
+    try:
+        # 1. Analyst Agent
+        analyst_prompt = f"Analyze {asset_name} at price {price:.2f}. RSI is {rsi:.1f}. EMA9 is {ind['ema9']:.2f} and EMA21 is {ind['ema21']:.2f}. Give a 1-sentence technical trend view in Malayalam."
+        analyst_resp = client.chat.completions.create(model=TEXT_GROQ_MODEL, messages=[{"role":"user", "content": analyst_prompt}], max_tokens=60)
+        analyst_view = analyst_resp.choices[0].message.content.strip()
 
-    # 2. Risk Manager Agent
-    risk_prompt = f"Given RSI {rsi:.1f} for {asset_name}, is it safe to trade right now? (If RSI > 75, it's risky. If RSI < 30, it's oversold). Reply in 1 sentence in Malayalam."
-    risk_view = client.chat.completions.create(model=TEXT_GROQ_MODEL, messages=[{"role":"user", "content": risk_prompt}], max_tokens=60).choices[0].message.content
+        # 2. Risk Manager Agent
+        risk_prompt = f"Given RSI {rsi:.1f} for {asset_name}, is it safe to trade right now? (If RSI > 75, it's risky. If RSI < 30, it's oversold). Reply in 1 sentence in Malayalam."
+        risk_resp = client.chat.completions.create(model=TEXT_GROQ_MODEL, messages=[{"role":"user", "content": risk_prompt}], max_tokens=60)
+        risk_view = risk_resp.choices[0].message.content.strip()
 
-    # 3. Trader Agent
-    trader_prompt = f"""
-    You are the Head Trader. Make a final decision (BUY, SELL, WAIT) for {asset_name}.
-    Analyst View: {analyst_view}
-    Risk Manager View: {risk_view}
-    News Sentiment: {news_sentiment}
-    
-    Reply ONLY in JSON: {{"decision": "BUY/SELL/WAIT", "reason": "Short Malayalam reason"}}
-    """
-    resp = client.chat.completions.create(model=TEXT_GROQ_MODEL, messages=[{"role":"user", "content": trader_prompt}], max_tokens=100)
-    
-    raw_out = resp.choices[0].message.content.strip()
-    json_match = re.search(r"\{.*\}", raw_out, re.DOTALL)
-    
-    if json_match:
-        parsed = json.loads(json_match.group(0))
+        # 3. Trader Agent
+        trader_prompt = f"""
+        You are the Head Trader. Make a final decision (BUY, SELL, WAIT) for {asset_name}.
+        Analyst View: {analyst_view}
+        Risk Manager View: {risk_view}
+        News Sentiment: {news_sentiment}
+        
+        Reply ONLY in JSON format: {{"decision": "BUY", "reason": "Short Malayalam reason"}}
+        """
+        trader_resp = client.chat.completions.create(model=TEXT_GROQ_MODEL, messages=[{"role":"user", "content": trader_prompt}], max_tokens=100)
+        
+        raw_out = (trader_resp.choices[0].message.content or "").strip()
+        json_match = re.search(r"\{.*\}", raw_out, re.DOTALL)
+        
+        final_decision = "WAIT"
+        final_reason = "AI could not decide."
+        
+        if json_match:
+            try:
+                parsed = json.loads(json_match.group(0))
+                final_decision = parsed.get("decision", "WAIT")
+                final_reason = parsed.get("reason", "No reason provided.")
+            except:
+                pass
+
         return {
             "analyst": analyst_view,
             "risk": risk_view,
-            "final_decision": parsed.get("decision", "WAIT"),
-            "reason": parsed.get("reason", "")
+            "final_decision": final_decision,
+            "reason": final_reason
         }
-    
-    return {"final_decision": "WAIT", "reason": "AI parsing error."}
+        
+    except Exception as e:
+        return {
+            "analyst": "Error analyzing trend.",
+            "risk": "Error analyzing risk.",
+            "final_decision": "ERROR",
+            "reason": f"AI Error: {str(e)}"
+        }
 
 
 @st.cache_data(ttl=55)
@@ -649,7 +667,7 @@ def get_market_advisor(selected_symbols: dict) -> list:
 init_db()
 
 if not st.session_state.auth:
-    st.markdown('<div style="text-align:center; padding-top:50px;"><h1>🔐 PAICHI AI TRADING TERMINAL v15.0</h1></div>', unsafe_allow_html=True)
+    st.markdown('<div style="text-align:center; padding-top:50px;"><h1>🔐 PAICHI AI TRADING TERMINAL v16.0</h1></div>', unsafe_allow_html=True)
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
         u = st.text_input("Username").strip().lower()
@@ -670,16 +688,16 @@ else:
 
     st.markdown(f"""
         <div class="terminal-banner">
-            <span style="font-size:24px; color:#FFD700; font-weight:800;">🚀 PAICHI AI TRADING TERMINAL v15.0</span><br>
+            <span style="font-size:24px; color:#FFD700; font-weight:800;">🚀 PAICHI AI TRADING TERMINAL v16.0</span><br>
             <span style="font-size:13px; color:#E0B0FF;">Welcome, {curr_user.capitalize()} | 🕒 {ist_now} ({gst_now})</span>
         </div>
     """, unsafe_allow_html=True)
 
     # --- SIDEBAR MENU ---
     st.sidebar.subheader("📌 Navigation Menu")
-    app_mode = st.sidebar.radio("Go to", ["📊 Live Signals", "🧠 AI Team Planner", "📈 Chart & Levels", "📝 Trading Journal", "⚙️ Settings"])
+    app_mode = st.sidebar.radio("Go to", ["📊 Market Signals", "🔍 Search Stock", "🧠 AI Team Planner", "📈 Chart & Levels", "📝 Trading Journal", "⚙️ Settings"])
     
-    # --- Live News Feed in Sidebar ---
+    # 🆕 Live News Feed in Sidebar
     st.sidebar.markdown("---")
     st.sidebar.subheader("📰 Live Market News")
     with st.sidebar:
@@ -697,13 +715,19 @@ else:
                 st.info("No news available right now.")
 
     # --- GLOBAL DATA FETCHING ---
-    symbols_map = {"Nifty 50": "^NSEI"}
-    
+    if app_mode == "🔍 Search Stock":
+        st.sidebar.markdown("---")
+        st.sidebar.subheader("🔍 Search Any Stock")
+        search_ticker = st.sidebar.text_input("Enter Ticker (e.g., AAPL, TSLA, RELIANCE.NS)", value="AAPL").strip().upper()
+        symbols_map = {search_ticker: search_ticker} if search_ticker else {"Nifty 50": "^NSEI"}
+    else:
+        symbols_map = {"Nifty 50": "^NSEI"}
+
     with st.spinner("Fetching Live Market Data..."):
         markets = get_market_advisor(symbols_map)
 
     if not markets:
-        st.warning("Fetching Live Market Data... മാർക്കറ്റ് അവധി ദിവസമാണെങ്കിൽ അവസാന ക്ലോസിങ് ഡാറ്റ ലോഡ് ആകുന്നതാണ്.")
+        st.warning("No data found for this ticker. Please check the symbol (e.g., use .NS for Indian stocks like RELIANCE.NS).")
         st.stop()
 
     chosen = markets[0]
@@ -722,8 +746,8 @@ else:
 
     # --- PAGES ROUTING ---
 
-    # 1. LIVE SIGNALS PAGE
-    if app_mode == "📊 Live Signals":
+    # 1. MARKET SIGNALS PAGE
+    if app_mode == "📊 Market Signals":
         st.subheader("📊 Live AI Market Signals")
         ind = chosen["indicators"]
         st.markdown(f"""
@@ -771,6 +795,8 @@ else:
     # 2. AI TEAM PLANNER PAGE
     elif app_mode == "🧠 AI Team Planner":
         st.subheader("🤖 AI Setup & Entry Agent")
+        
+        # --- ഭാഗം 1: മാനുവൽ എൻട്രി പ്ലാനർ ---
         m_col1, m_col2, m_col3 = st.columns(3)
         with m_col1:
             user_sup = st.number_input("Your Chart Support Level", value=round(chosen["s1"], 1), step=5.0)
@@ -800,7 +826,7 @@ else:
                 </div>
             """, unsafe_allow_html=True)
 
-        # Multi-Agent Team Section
+        # --- ഭാഗം 2: Multi-Agent Trading Team (AI ഏജന്റ്) ---
         st.markdown("---")
         st.subheader("👥 Multi-Agent Trading Team Analysis")
         st.write("ഇവിടെ വിവിധ AI ഏജന്റുകൾ ചേർന്ന് ഒരു ടീമായി ട്രേഡിംഗ് തീരുമാനം എടുക്കുന്നു.")
