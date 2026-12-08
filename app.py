@@ -7,6 +7,7 @@ import urllib.parse
 from datetime import datetime, time, timedelta, timezone
 import random
 import numpy as np
+import xml.etree.ElementTree as ET
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -17,12 +18,12 @@ from groq import Groq
 from streamlit_autorefresh import st_autorefresh
 
 # --- 1. CONFIG & SETTINGS ---
-st.set_page_config(page_title="PAICHI AI TRADING v13.0", layout="wide")
+st.set_page_config(page_title="PAICHI AI TRADING v14.0", layout="wide")
 st_autorefresh(interval=60000, key="auto_refresh")
 
 GST = timezone(timedelta(hours=4))
 IST = timezone(timedelta(hours=5, minutes=30))
-DB_FILE = "paichi_terminal_v13.db"
+DB_FILE = "paichi_terminal_v14.db"
 NIFTY_LOT_SIZE = 75
 
 WA_PHONE = st.secrets.get("WA_PHONE", "971551347989")
@@ -236,10 +237,54 @@ def send_callmebot_whatsapp(message_text: str) -> bool:
         return False
 
 
+def calculate_supertrend(df: pd.DataFrame, period: int = 10, multiplier: float = 3.0) -> pd.DataFrame:
+    data = df.copy()
+    data['H-L'] = data['High'] - data['Low']
+    data['H-PC'] = (data['High'] - data['Close'].shift(1)).abs()
+    data['L-PC'] = (data['Low'] - data['Close'].shift(1)).abs()
+    data['TR'] = data[['H-L', 'H-PC', 'L-PC']].max(axis=1)
+    
+    data['ATR_ST'] = data['TR'].rolling(window=period).mean()
+    data['Basic_Upper'] = (data['High'] + data['Low']) / 2 + (multiplier * data['ATR_ST'])
+    data['Basic_Lower'] = (data['High'] + data['Low']) / 2 - (multiplier * data['ATR_ST'])
+    
+    data['Final_Upper'] = 0.0
+    data['Final_Lower'] = 0.0
+    data['SuperTrend'] = 0.0
+    data['Trend'] = 1
+    
+    for i in range(1, len(data)):
+        if data['Close'].iloc[i] > data['Final_Upper'].iloc[i-1]:
+            data.loc[data.index[i], 'Trend'] = 1
+        elif data['Close'].iloc[i] < data['Final_Lower'].iloc[i-1]:
+            data.loc[data.index[i], 'Trend'] = -1
+        else:
+            data.loc[data.index[i], 'Trend'] = data['Trend'].iloc[i-1]
+            
+        if data['Trend'].iloc[i] == 1 and data['Basic_Lower'].iloc[i] > data['Final_Lower'].iloc[i-1]:
+            data.loc[data.index[i], 'Final_Lower'] = data['Basic_Lower'].iloc[i]
+        elif data['Trend'].iloc[i] == -1 and data['Basic_Upper'].iloc[i] < data['Final_Upper'].iloc[i-1]:
+            data.loc[data.index[i], 'Final_Upper'] = data['Basic_Upper'].iloc[i]
+            
+        if data['Trend'].iloc[i] == 1:
+            data.loc[data.index[i], 'SuperTrend'] = data['Final_Lower'].iloc[i]
+        else:
+            data.loc[data.index[i], 'SuperTrend'] = data['Final_Upper'].iloc[i]
+            
+    return data
+
+
 def calculate_extra_indicators(df: pd.DataFrame) -> dict:
     data = df.copy()
     data["EMA9"] = data["Close"].ewm(span=9, adjust=False).mean()
     data["EMA21"] = data["Close"].ewm(span=21, adjust=False).mean()
+
+    # VWAP
+    data['Typical_Price'] = (data['High'] + data['Low'] + data['Close']) / 3
+    data['VWAP'] = (data['Typical_Price'] * data['Volume']).cumsum() / data['Volume'].cumsum()
+
+    # SuperTrend
+    data = calculate_supertrend(data)
 
     sma20 = data["Close"].rolling(window=20).mean()
     std20 = data["Close"].rolling(window=20).std()
@@ -257,6 +302,9 @@ def calculate_extra_indicators(df: pd.DataFrame) -> dict:
     return {
         "ema9": float(latest["EMA9"]) if pd.notna(latest["EMA9"]) else last_close,
         "ema21": float(latest["EMA21"]) if pd.notna(latest["EMA21"]) else last_close,
+        "vwap": float(latest["VWAP"]) if pd.notna(latest["VWAP"]) else last_close,
+        "supertrend": float(latest["SuperTrend"]) if pd.notna(latest["SuperTrend"]) else last_close,
+        "trend": int(latest["Trend"]) if pd.notna(latest["Trend"]) else 1,
         "bb_upper": float(latest["BB_Upper"]) if pd.notna(latest["BB_Upper"]) else last_close,
         "bb_lower": float(latest["BB_Lower"]) if pd.notna(latest["BB_Lower"]) else last_close,
         "atr": float(latest["ATR14"]) if pd.notna(latest["ATR14"]) else 25.0,
@@ -271,7 +319,64 @@ def extract_first_number(text_val, fallback: float) -> float:
     return float(match.group(0)) if match else float(fallback)
 
 
-# --- 6. AI SIGNAL, ENTRY PLAN & MISTAKE REVIEWER ---
+# --- 6. NEWS FEED ENGINE ---
+@st.cache_data(ttl=300)
+def get_market_news():
+    try:
+        url = "https://news.google.com/rss/search?q=Nifty+OR+Sensex+OR+Indian+Stock+Market&hl=en-IN&gl=IN&ceid=IN:en"
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        response = requests.get(url, headers=headers, timeout=10)
+        response.raise_for_status()
+        
+        root = ET.fromstring(response.content)
+        news_items = []
+        
+        for item in root.findall('./channel/item')[:5]:
+            title = item.find('title').text
+            link = item.find('link').text
+            pub_date = item.find('pubDate').text
+            
+            try:
+                dt = pd.to_datetime(pub_date)
+                pub_date_str = dt.strftime("%d %b %Y %I:%M %p")
+            except:
+                pub_date_str = pub_date
+                
+            news_items.append({
+                "title": title,
+                "link": link,
+                "date": pub_date_str
+            })
+        return news_items
+    except Exception as e:
+        print(f"News Fetch Error: {e}")
+        return []
+
+
+def get_news_sentiment(news_list):
+    if not news_list or not GROQ_API_KEY:
+        return "Sentiment analysis unavailable."
+        
+    titles = "\n".join([f"- {n['title']}" for n in news_list])
+    prompt = f"""
+    Analyze the sentiment of these recent market news headlines:
+    {titles}
+    
+    Reply in Malayalam with one short sentence: Is the overall market sentiment Positive, Negative, or Neutral? Why?
+    """
+    try:
+        client = Groq(api_key=GROQ_API_KEY)
+        resp = client.chat.completions.create(
+            model=TEXT_GROQ_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=100
+        )
+        return resp.choices[0].message.content.strip()
+    except:
+        return "AI sentiment analysis error."
+
+
+# --- 7. AI SIGNAL, ENTRY PLAN & MISTAKE REVIEWER ---
 def get_ai_trading_signal(asset_name, last_price, rsi, pivot, s1, r1, prev_close, ind):
     if not GROQ_API_KEY:
         return None
@@ -283,6 +388,7 @@ def get_ai_trading_signal(asset_name, last_price, rsi, pivot, s1, r1, prev_close
     - Previous Close: {prev_close:.2f}
     - Pivot: {pivot:.2f} | S1: {s1:.2f} | R1: {r1:.2f}
     - RSI (14): {rsi:.1f} | {trend_txt} | EMA9: {ind['ema9']:.2f} | EMA21: {ind['ema21']:.2f} | ATR14: {ind['atr']:.1f}
+    - VWAP: {ind['vwap']:.2f} | SuperTrend: {ind['supertrend']:.2f} (Trend: {'UP' if ind['trend'] == 1 else 'DOWN'})
 
     Decide signal: "BUY", "SELL", or "WAIT" (choose WAIT if sideways, unclear, or RSI > 78 overbought).
     Suggest realistic Stop-Loss (sl) and Target (target).
@@ -306,16 +412,7 @@ def get_ai_trading_signal(asset_name, last_price, rsi, pivot, s1, r1, prev_close
     return None
 
 
-def get_ai_entry_plan(
-    asset_name: str,
-    spot_price: float,
-    user_sup: float,
-    user_res: float,
-    pivot: float,
-    rsi: float,
-    ind: dict,
-    trade_dir: str,
-) -> dict:
+def get_ai_entry_plan(asset_name, spot_price, user_sup, user_res, pivot, rsi, ind, trade_dir):
     trend_txt = "Bullish (EMA9 > EMA21)" if ind["ema9"] > ind["ema21"] else "Bearish (EMA9 < EMA21)"
 
     if not GROQ_API_KEY:
@@ -353,6 +450,7 @@ def get_ai_entry_plan(
     - Instrument: {asset_name} | Spot Price: {spot_price:.2f}
     - Manual Support: {user_sup:.2f} | Manual Resistance: {user_res:.2f} | Pivot: {pivot:.2f}
     - Indicators: {trend_txt}, EMA9={ind['ema9']:.2f}, EMA21={ind['ema21']:.2f}, RSI={rsi:.1f}, ATR14={ind['atr']:.1f}
+    - VWAP: {ind['vwap']:.2f} | SuperTrend: {ind['supertrend']:.2f} ({'UP' if ind['trend'] == 1 else 'DOWN'})
     - Bollinger Range: {ind['bb_lower']:.2f} to {ind['bb_upper']:.2f}
     - Trader View: {trade_dir} | Rule: Max 1 trade per day, strict Stop-Loss.
 
@@ -509,11 +607,11 @@ def get_market_advisor(selected_symbols: dict) -> list:
     return results
 
 
-# --- 7. MAIN APP ---
+# --- 8. MAIN APP ---
 init_db()
 
 if not st.session_state.auth:
-    st.markdown('<div style="text-align:center; padding-top:50px;"><h1>🔐 PAICHI AI TRADING TERMINAL v13.0</h1></div>', unsafe_allow_html=True)
+    st.markdown('<div style="text-align:center; padding-top:50px;"><h1>🔐 PAICHI AI TRADING TERMINAL v14.0</h1></div>', unsafe_allow_html=True)
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
         u = st.text_input("Username").strip().lower()
@@ -534,7 +632,7 @@ else:
 
     st.markdown(f"""
         <div class="terminal-banner">
-            <span style="font-size:24px; color:#FFD700; font-weight:800;">🚀 PAICHI AI TRADING TERMINAL v13.0</span><br>
+            <span style="font-size:24px; color:#FFD700; font-weight:800;">🚀 PAICHI AI TRADING TERMINAL v14.0</span><br>
             <span style="font-size:13px; color:#E0B0FF;">Welcome, {curr_user.capitalize()} | 🕒 {ist_now} ({gst_now})</span>
         </div>
     """, unsafe_allow_html=True)
@@ -542,6 +640,23 @@ else:
     # --- SIDEBAR MENU ---
     st.sidebar.subheader("📌 Navigation Menu")
     app_mode = st.sidebar.radio("Go to", ["📊 Live Signals", "🧠 AI Entry Planner", "📈 Chart & Levels", "📝 Trading Journal", "⚙️ Settings"])
+    
+    # 🆕 Live News Feed in Sidebar
+    st.sidebar.markdown("---")
+    st.sidebar.subheader("📰 Live Market News")
+    with st.sidebar:
+        with st.spinner("Loading News..."):
+            news_list = get_market_news()
+            if news_list:
+                for news in news_list:
+                    st.markdown(f"""
+                        <div style="background: rgba(255,255,255,0.05); padding: 8px; border-radius: 8px; margin-bottom: 8px; border-left: 3px solid #FFD700;">
+                            <a href="{news['link']}" target="_blank" style="color: #00BFFF; text-decoration: none; font-size: 13px; font-weight: 600;">{news['title']}</a><br>
+                            <span style="color: #aaa; font-size: 10px;">{news['date']}</span>
+                        </div>
+                    """, unsafe_allow_html=True)
+            else:
+                st.info("No news available right now.")
 
     # --- GLOBAL DATA FETCHING ---
     symbols_map = {"Nifty 50": "^NSEI"}
@@ -590,6 +705,10 @@ else:
                     <span class="level-pill">RSI: {chosen["rsi"]:.1f}</span>
                 </div>
                 <div style="margin-top:6px;">
+                    <span class="level-pill">VWAP: {ind['vwap']:,.1f}</span>
+                    <span class="level-pill" style="color: {'#00FF88' if ind['trend'] == 1 else '#FF4B4B'};">ST: {ind['supertrend']:,.1f}</span>
+                </div>
+                <div style="margin-top:6px;">
                     <span class="level-pill" style="color:#FF8080;">🛑 SL: {chosen["sl"]:,.1f}</span>
                     <span class="level-pill" style="color:#80FFAA;">🎯 Target: {chosen["target"]:,.1f}</span>
                 </div>
@@ -601,6 +720,10 @@ else:
             st.warning(f"⚠️ Overbought Caution (RSI: {chosen['rsi']:.1f}) — Pullback / Profit booking സാധ്യത ശ്രദ്ധിക്കുക.")
         elif chosen["rsi"] <= 25:
             st.warning(f"⚠️ Oversold Caution (RSI: {chosen['rsi']:.1f}) — Bounce സാധ്യത ശ്രദ്ധിക്കുക.")
+        
+        if news_list:
+            sentiment = get_news_sentiment(news_list)
+            st.info(f"🧠 **AI News Sentiment:** {sentiment}")
         
         if st.button("📲 Send WhatsApp Alert"):
             auto_msg = f"🚀 *PAICHI SIGNAL*\nAsset: {chosen['name']}\nSignal: {chosen['signal']}\nPrice: {chosen['price']:.2f}"
@@ -650,16 +773,22 @@ else:
             )
         ])
         if "EMA9" in hist_df.columns:
-            fig.add_trace(go.Scatter(x=hist_df[time_col], y=hist_df["EMA9"], mode="lines", name="EMA 9", line=dict(color="#00BFFF", width=1.8)))
+            fig.add_trace(go.Scatter(x=hist_df[time_col], y=hist_df["EMA9"], mode="lines", name="EMA 9", line=dict(color="#00BFFF", width=1.2)))
         if "EMA21" in hist_df.columns:
-            fig.add_trace(go.Scatter(x=hist_df[time_col], y=hist_df["EMA21"], mode="lines", name="EMA 21", line=dict(color="#FFA500", width=1.8)))
+            fig.add_trace(go.Scatter(x=hist_df[time_col], y=hist_df["EMA21"], mode="lines", name="EMA 21", line=dict(color="#FFA500", width=1.2)))
+        
+        if "VWAP" in hist_df.columns:
+            fig.add_trace(go.Scatter(x=hist_df[time_col], y=hist_df["VWAP"], mode="lines", name="VWAP", line=dict(color="#FF00FF", width=1.5, dash='dot')))
+
+        if "SuperTrend" in hist_df.columns:
+            fig.add_trace(go.Scatter(x=hist_df[time_col], y=hist_df["SuperTrend"], mode="lines", name="SuperTrend", line=dict(color="#FFD700", width=2)))
 
         fig.add_hline(y=chosen["r1"], line_dash="dash", line_color="#00FF88", annotation_text="R1 Resistance")
         fig.add_hline(y=chosen["s1"], line_dash="dash", line_color="#FF4B4B", annotation_text="S1 Support")
         fig.add_hline(y=chosen["pivot"], line_dash="dot", line_color="#FFD700", annotation_text="Pivot")
 
         fig.update_layout(
-            title=f"{chosen['name']} 5-Min Chart",
+            title=f"{chosen['name']} 5-Min Chart (EMA, VWAP, SuperTrend)",
             xaxis_rangeslider_visible=False, template="plotly_dark",
             height=500, margin=dict(l=10, r=10, t=40, b=10),
         )
