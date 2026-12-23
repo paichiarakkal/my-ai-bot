@@ -1,14 +1,12 @@
 import json
-import math
 import os
 import re
 import sqlite3
 import urllib.parse
-from datetime import datetime, time, timedelta, timezone
-import random
-import numpy as np
 import xml.etree.ElementTree as ET
+from datetime import datetime, time, timedelta, timezone
 
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import requests
@@ -18,24 +16,30 @@ from groq import Groq
 from streamlit_autorefresh import st_autorefresh
 
 # --- 1. CONFIG & SETTINGS ---
-st.set_page_config(page_title="PAICHI AI TRADING v16.0", layout="wide")
+st.set_page_config(page_title="PAICHI AI TRADING v16.1", layout="wide")
 st_autorefresh(interval=60000, key="auto_refresh")
 
 GST = timezone(timedelta(hours=4))
 IST = timezone(timedelta(hours=5, minutes=30))
 DB_FILE = "paichi_terminal_v16.db"
 NIFTY_LOT_SIZE = 75
+UPSTOX_BASIC_ORDER_FEE = 20.0  # ₹20 per order (buy + sell ≈ ₹40)
 
-WA_PHONE = st.secrets.get("WA_PHONE", "971551347989")
-WA_API_KEY = st.secrets.get("WA_API_KEY", "7463030")
+WA_PHONE = st.secrets.get("WA_PHONE", "")
+WA_API_KEY = st.secrets.get("WA_API_KEY", "")
 GROQ_API_KEY = st.secrets.get("GROQ_API_KEY", "")
 TEXT_GROQ_MODEL = "openai/gpt-oss-120b"
 
-USERS = st.secrets.get("TERMINAL_USERS", {
-    "faisal": "faisal147",
-    "shabana": "shabana123",
-    "admin": "paichi786",
-})
+USERS = dict(
+    st.secrets.get(
+        "TERMINAL_USERS",
+        {
+            "faisal": "faisal147",
+            "shabana": "shabana123",
+            "admin": "paichi786",
+        },
+    )
+)
 
 
 # --- 2. DATABASE & PERMANENT MEMORY ---
@@ -65,16 +69,42 @@ def init_db():
     conn.close()
 
 
-def add_journal_trade(user_name, asset, setup_model, option_bias, entry_price, sl_price, target_price, qty, followed_rules, notes):
+def add_journal_trade(
+    user_name,
+    asset,
+    setup_model,
+    option_bias,
+    entry_price,
+    sl_price,
+    target_price,
+    qty,
+    followed_rules,
+    notes,
+):
     today_ist = datetime.now(IST).strftime("%Y-%m-%d")
     conn = sqlite3.connect(DB_FILE)
     cur = conn.cursor()
-    cur.execute("""
+    cur.execute(
+        """
         INSERT INTO journal_trades (
             trade_date, user_name, asset, setup_model, option_bias,
             entry_price, sl_price, target_price, qty, followed_rules, status, notes
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?)
-    """, (today_ist, user_name, asset, setup_model, option_bias, entry_price, sl_price, target_price, qty, followed_rules, notes))
+    """,
+        (
+            today_ist,
+            user_name,
+            asset,
+            setup_model,
+            option_bias,
+            entry_price,
+            sl_price,
+            target_price,
+            qty,
+            followed_rules,
+            notes,
+        ),
+    )
     conn.commit()
     conn.close()
 
@@ -89,11 +119,14 @@ def close_journal_trade(trade_id: int, exit_price: float) -> float:
         return 0.0
     entry_p, qty = float(row[0]), int(row[1])
     pnl = (exit_price - entry_p) * qty
-    cur.execute("""
+    cur.execute(
+        """
         UPDATE journal_trades
         SET exit_price = ?, pnl = ?, status = 'CLOSED'
         WHERE id = ?
-    """, (exit_price, pnl, trade_id))
+    """,
+        (exit_price, pnl, trade_id),
+    )
     conn.commit()
     conn.close()
     return pnl
@@ -106,18 +139,10 @@ def get_journal_df() -> pd.DataFrame:
     return df
 
 
-def get_stored_signal(asset_name: str) -> str:
-    filename = f"sig_{asset_name.replace(' ', '_')}.txt"
-    if os.path.exists(filename):
-        with open(filename, "r", encoding="utf-8") as f:
-            return f.read().strip()
-    return ""
-
-
-def save_signal_to_file(asset_name: str, signal_text: str):
-    filename = f"sig_{asset_name.replace(' ', '_')}.txt"
-    with open(filename, "w", encoding="utf-8") as f:
-        f.write(signal_text)
+def estimate_basic_net_pnl(gross_pnl: float) -> float:
+    brokerage_round_trip = UPSTOX_BASIC_ORDER_FEE * 2  # ₹40
+    est_statutory_taxes = abs(gross_pnl) * 0.001
+    return gross_pnl - brokerage_round_trip - est_statutory_taxes
 
 
 def get_kill_switch_status() -> bool:
@@ -165,7 +190,8 @@ def get_market_session_status(now_ist: datetime, atr_val: float, spot_price: flo
 
 
 # --- 4. PREMIUM FINTECH DESIGN ---
-st.markdown("""
+st.markdown(
+    """
     <style>
     @import url('https://fonts.googleapis.com/css2?family=Poppins:wght@400;600;700;800&display=swap');
     html, body, [class*="css"] { font-family: 'Poppins', sans-serif !important; }
@@ -212,14 +238,20 @@ st.markdown("""
     }
     h1, h2, h3, p, label { color: white !important; }
     </style>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
-if "auth" not in st.session_state:
-    st.session_state.auth = False
-if "user" not in st.session_state:
-    st.session_state.user = ""
-if "last_entry_plan" not in st.session_state:
-    st.session_state.last_entry_plan = None
+for key, default in [
+    ("auth", False),
+    ("user", ""),
+    ("last_entry_plan", None),
+    ("auto_wa_alerts", True),
+    ("last_wa_signal_key", ""),
+    ("news_list", []),
+]:
+    if key not in st.session_state:
+        st.session_state[key] = default
 
 
 # --- 5. WHATSAPP & INDICATOR ENGINES ---
@@ -239,38 +271,55 @@ def send_callmebot_whatsapp(message_text: str) -> bool:
 
 def calculate_supertrend(df: pd.DataFrame, period: int = 10, multiplier: float = 3.0) -> pd.DataFrame:
     data = df.copy()
-    data['H-L'] = data['High'] - data['Low']
-    data['H-PC'] = (data['High'] - data['Close'].shift(1)).abs()
-    data['L-PC'] = (data['Low'] - data['Close'].shift(1)).abs()
-    data['TR'] = data[['H-L', 'H-PC', 'L-PC']].max(axis=1)
-    
-    data['ATR_ST'] = data['TR'].rolling(window=period).mean()
-    data['Basic_Upper'] = (data['High'] + data['Low']) / 2 + (multiplier * data['ATR_ST'])
-    data['Basic_Lower'] = (data['High'] + data['Low']) / 2 - (multiplier * data['ATR_ST'])
-    
-    data['Final_Upper'] = 0.0
-    data['Final_Lower'] = 0.0
-    data['SuperTrend'] = 0.0
-    data['Trend'] = 1
-    
+    data["H-L"] = data["High"] - data["Low"]
+    data["H-PC"] = (data["High"] - data["Close"].shift(1)).abs()
+    data["L-PC"] = (data["Low"] - data["Close"].shift(1)).abs()
+    data["TR"] = data[["H-L", "H-PC", "L-PC"]].max(axis=1)
+
+    data["ATR_ST"] = data["TR"].rolling(window=period).mean()
+    data["Basic_Upper"] = (data["High"] + data["Low"]) / 2 + (multiplier * data["ATR_ST"])
+    data["Basic_Lower"] = (data["High"] + data["Low"]) / 2 - (multiplier * data["ATR_ST"])
+
+    data["Final_Upper"] = data["Basic_Upper"].bfill().fillna(data["Close"])
+    data["Final_Lower"] = data["Basic_Lower"].bfill().fillna(data["Close"])
+    data["SuperTrend"] = data["Close"].astype(float)
+    data["Trend"] = 1
+
     for i in range(1, len(data)):
-        if data['Close'].iloc[i] > data['Final_Upper'].iloc[i-1]:
-            data.loc[data.index[i], 'Trend'] = 1
-        elif data['Close'].iloc[i] < data['Final_Lower'].iloc[i-1]:
-            data.loc[data.index[i], 'Trend'] = -1
+        prev_upper = float(data["Final_Upper"].iloc[i - 1])
+        prev_lower = float(data["Final_Lower"].iloc[i - 1])
+        prev_trend = int(data["Trend"].iloc[i - 1])
+        curr_close = float(data["Close"].iloc[i])
+        curr_upper = data["Basic_Upper"].iloc[i]
+        curr_lower = data["Basic_Lower"].iloc[i]
+
+        if pd.isna(curr_upper) or pd.isna(curr_lower):
+            data.iloc[i, data.columns.get_loc("Trend")] = prev_trend
+            data.iloc[i, data.columns.get_loc("SuperTrend")] = data["SuperTrend"].iloc[i - 1]
+            continue
+
+        curr_upper_f = float(curr_upper)
+        curr_lower_f = float(curr_lower)
+
+        if curr_close > prev_upper:
+            trend = 1
+        elif curr_close < prev_lower:
+            trend = -1
         else:
-            data.loc[data.index[i], 'Trend'] = data['Trend'].iloc[i-1]
-            
-        if data['Trend'].iloc[i] == 1 and data['Basic_Lower'].iloc[i] > data['Final_Lower'].iloc[i-1]:
-            data.loc[data.index[i], 'Final_Lower'] = data['Basic_Lower'].iloc[i]
-        elif data['Trend'].iloc[i] == -1 and data['Basic_Upper'].iloc[i] < data['Final_Upper'].iloc[i-1]:
-            data.loc[data.index[i], 'Final_Upper'] = data['Basic_Upper'].iloc[i]
-            
-        if data['Trend'].iloc[i] == 1:
-            data.loc[data.index[i], 'SuperTrend'] = data['Final_Lower'].iloc[i]
-        else:
-            data.loc[data.index[i], 'SuperTrend'] = data['Final_Upper'].iloc[i]
-            
+            trend = prev_trend
+
+        final_lower = (
+            max(curr_lower_f, prev_lower) if trend == 1 else curr_lower_f
+        )
+        final_upper = (
+            min(curr_upper_f, prev_upper) if trend == -1 else curr_upper_f
+        )
+
+        data.iloc[i, data.columns.get_loc("Trend")] = trend
+        data.iloc[i, data.columns.get_loc("Final_Lower")] = final_lower
+        data.iloc[i, data.columns.get_loc("Final_Upper")] = final_upper
+        data.iloc[i, data.columns.get_loc("SuperTrend")] = final_lower if trend == 1 else final_upper
+
     return data
 
 
@@ -279,8 +328,10 @@ def calculate_extra_indicators(df: pd.DataFrame) -> dict:
     data["EMA9"] = data["Close"].ewm(span=9, adjust=False).mean()
     data["EMA21"] = data["Close"].ewm(span=21, adjust=False).mean()
 
-    data['Typical_Price'] = (data['High'] + data['Low'] + data['Close']) / 3
-    data['VWAP'] = (data['Typical_Price'] * data['Volume']).cumsum() / data['Volume'].cumsum()
+    vol = data["Volume"].replace(0, np.nan)
+    typical_pv = ((data["High"] + data["Low"] + data["Close"]) / 3) * vol
+    cum_vol = vol.cumsum()
+    data["VWAP"] = (typical_pv.cumsum() / cum_vol).ffill().fillna(data["Close"])
 
     data = calculate_supertrend(data)
 
@@ -310,67 +361,52 @@ def calculate_extra_indicators(df: pd.DataFrame) -> dict:
     }
 
 
-def extract_first_number(text_val, fallback: float) -> float:
-    if isinstance(text_val, (int, float)):
-        return float(text_val)
-    match = re.search(r"\d+(?:\.\d+)?", str(text_val).replace(",", ""))
-    return float(match.group(0)) if match else float(fallback)
-
-
 # --- 6. NEWS FEED ENGINE ---
 @st.cache_data(ttl=300)
 def get_market_news():
     try:
         url = "https://news.google.com/rss/search?q=Nifty+OR+Sensex+OR+Indian+Stock+Market&hl=en-IN&gl=IN&ceid=IN:en"
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        headers = {"User-Agent": "Mozilla/5.0"}
         response = requests.get(url, headers=headers, timeout=10)
         response.raise_for_status()
-        
+
         root = ET.fromstring(response.content)
         news_items = []
-        
-        for item in root.findall('./channel/item')[:5]:
-            title = item.find('title').text
-            link = item.find('link').text
-            pub_date = item.find('pubDate').text
-            
-            try:
-                dt = pd.to_datetime(pub_date)
-                pub_date_str = dt.strftime("%d %b %Y %I:%M %p")
-            except:
-                pub_date_str = pub_date
-                
-            news_items.append({
-                "title": title,
-                "link": link,
-                "date": pub_date_str
-            })
+        for item in root.findall("./channel/item")[:5]:
+            title_el = item.find("title")
+            link_el = item.find("link")
+            date_el = item.find("pubDate")
+            if title_el is None or link_el is None:
+                continue
+            pub_date_str = ""
+            if date_el is not None and date_el.text:
+                try:
+                    pub_date_str = pd.to_datetime(date_el.text).strftime("%d %b %Y %I:%M %p")
+                except Exception:
+                    pub_date_str = date_el.text
+            news_items.append({"title": title_el.text, "link": link_el.text, "date": pub_date_str})
         return news_items
-    except Exception as e:
-        print(f"News Fetch Error: {e}")
+    except Exception:
         return []
 
 
 def get_news_sentiment(news_list):
     if not news_list or not GROQ_API_KEY:
         return "Sentiment analysis unavailable."
-        
     titles = "\n".join([f"- {n['title']}" for n in news_list])
-    prompt = f"""
-    Analyze the sentiment of these recent market news headlines:
-    {titles}
-    
-    Reply in Malayalam with one short sentence: Is the overall market sentiment Positive, Negative, or Neutral? Why?
-    """
+    prompt = (
+        f"Analyze the sentiment of these recent market news headlines:\n{titles}\n\n"
+        "Reply in Malayalam with one short sentence: Is the overall market sentiment Positive, Negative, or Neutral? Why?"
+    )
     try:
         client = Groq(api_key=GROQ_API_KEY)
         resp = client.chat.completions.create(
             model=TEXT_GROQ_MODEL,
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=100
+            max_tokens=100,
         )
-        return resp.choices[0].message.content.strip()
-    except:
+        return (resp.choices[0].message.content or "").strip()
+    except Exception:
         return "AI sentiment analysis error."
 
 
@@ -378,7 +414,6 @@ def get_news_sentiment(news_list):
 def get_ai_trading_signal(asset_name, last_price, rsi, pivot, s1, r1, prev_close, ind):
     if not GROQ_API_KEY:
         return None
-
     trend_txt = "Bullish (EMA9 > EMA21)" if ind["ema9"] > ind["ema21"] else "Bearish (EMA9 < EMA21)"
     prompt = f"""
     You are an expert Indian Stock Market & Options Analyst. Analyze {asset_name} for educational study only:
@@ -388,9 +423,8 @@ def get_ai_trading_signal(asset_name, last_price, rsi, pivot, s1, r1, prev_close
     - RSI (14): {rsi:.1f} | {trend_txt} | EMA9: {ind['ema9']:.2f} | EMA21: {ind['ema21']:.2f} | ATR14: {ind['atr']:.1f}
     - VWAP: {ind['vwap']:.2f} | SuperTrend: {ind['supertrend']:.2f} (Trend: {'UP' if ind['trend'] == 1 else 'DOWN'})
 
-    Decide signal: "BUY", "SELL", or "WAIT" (choose WAIT if sideways, unclear, or RSI > 78 overbought).
-    Suggest realistic Stop-Loss (sl) and Target (target).
-    Return ONLY valid JSON (no markdown):
+    Decide signal: "BUY", "SELL", or "WAIT".
+    Return ONLY valid JSON:
     {{"signal": "WAIT", "sl": {s1:.2f}, "target": {r1:.2f}, "reason": "Short reason in Malayalam (max 12 words)"}}
     """
     try:
@@ -405,17 +439,17 @@ def get_ai_trading_signal(asset_name, last_price, rsi, pivot, s1, r1, prev_close
         json_match = re.search(r"\{.*\}", raw_out, re.DOTALL)
         if json_match:
             return json.loads(json_match.group(0))
-    except Exception as e:
-        print(f"AI Signal Error: {e}")
+    except Exception:
+        return None
     return None
 
 
 def get_ai_entry_plan(asset_name, spot_price, user_sup, user_res, pivot, rsi, ind, trade_dir):
-    trend_txt = "Bullish (EMA9 > EMA21)" if ind["ema9"] > ind["ema21"] else "Bearish (EMA9 < EMA21)"
-
+    atr_buf = max(ind["atr"] * 0.75, 10.0)
     if not GROQ_API_KEY:
-        atr_buf = max(ind["atr"] * 0.75, 10.0)
-        if trade_dir == "CE / Bullish Setup" or (trade_dir == "Auto (AI Decide)" and spot_price >= pivot and ind["ema9"] >= ind["ema21"]):
+        if trade_dir == "CE / Bullish Setup" or (
+            trade_dir == "Auto (AI Decide)" and spot_price >= pivot and ind["ema9"] >= ind["ema21"]
+        ):
             return {
                 "model": "Support Bounce / Bullish Continuation",
                 "option_bias": "CE",
@@ -424,7 +458,9 @@ def get_ai_entry_plan(asset_name, spot_price, user_sup, user_res, pivot, rsi, in
                 "target": f"{user_res:.1f}",
                 "checklist": "കാൻഡിൽ ക്ലോസിംഗ് കൺഫർമേഷൻ ഇല്ലാതെ എൻട്രി എടുക്കരുത്; 1-ട്രേഡ് നിയമം പാലിക്കുക.",
             }
-        if trade_dir == "PE / Bearish Setup" or (trade_dir == "Auto (AI Decide)" and spot_price < pivot and ind["ema9"] < ind["ema21"]):
+        if trade_dir == "PE / Bearish Setup" or (
+            trade_dir == "Auto (AI Decide)" and spot_price < pivot and ind["ema9"] < ind["ema21"]
+        ):
             return {
                 "model": "Resistance Rejection / Bearish Breakdown",
                 "option_bias": "PE",
@@ -442,25 +478,14 @@ def get_ai_entry_plan(asset_name, spot_price, user_sup, user_res, pivot, rsi, in
             "checklist": "സൈഡ്‌വേസ് റേഞ്ചിൽ തിടുക്കപ്പെട്ട് ട്രേഡ് എടുക്കരുത്; വ്യക്തമായ ബ്രേക്ക്/ബൗൺസ് കാത്തിരിക്കുക.",
         }
 
+    trend_txt = "Bullish (EMA9 > EMA21)" if ind["ema9"] > ind["ema21"] else "Bearish (EMA9 < EMA21)"
     prompt = f"""
-    You are a disciplined Nifty Options study coach (educational analysis only, NOT financial advice).
-    Analyze this setup:
-    - Instrument: {asset_name} | Spot Price: {spot_price:.2f}
-    - Manual Support: {user_sup:.2f} | Manual Resistance: {user_res:.2f} | Pivot: {pivot:.2f}
-    - Indicators: {trend_txt}, EMA9={ind['ema9']:.2f}, EMA21={ind['ema21']:.2f}, RSI={rsi:.1f}, ATR14={ind['atr']:.1f}
-    - VWAP: {ind['vwap']:.2f} | SuperTrend: {ind['supertrend']:.2f} ({'UP' if ind['trend'] == 1 else 'DOWN'})
-    - Bollinger Range: {ind['bb_lower']:.2f} to {ind['bb_upper']:.2f}
-    - Trader View: {trade_dir} | Rule: Max 1 trade per day, strict Stop-Loss.
-
-    Suggest:
-    1) Setup model name
-    2) Option bias ("CE", "PE", or "WAIT")
-    3) Entry level/zone
-    4) Stop-Loss level & Target level
-    5) Short Malayalam study checklist (max 15 words)
-
-    Return ONLY valid JSON (no markdown):
-    {{"model":"...", "option_bias":"WAIT", "entry":"...", "sl":"...", "target":"...", "checklist":"..."}}
+    Educational analysis only. Instrument: {asset_name} | Spot: {spot_price:.2f}
+    Manual Support: {user_sup:.2f} | Resistance: {user_res:.2f} | Pivot: {pivot:.2f}
+    Indicators: {trend_txt}, EMA9={ind['ema9']:.2f}, EMA21={ind['ema21']:.2f}, RSI={rsi:.1f}, ATR14={ind['atr']:.1f}
+    View: {trade_dir} | Rule: Max 1 trade per day, strict SL.
+    Return ONLY JSON:
+    {{"model":"...", "option_bias":"WAIT", "entry":"...", "sl":"...", "target":"...", "checklist":"Malayalam max 15 words"}}
     """
     try:
         client = Groq(api_key=GROQ_API_KEY)
@@ -474,8 +499,8 @@ def get_ai_entry_plan(asset_name, spot_price, user_sup, user_res, pivot, rsi, in
         json_match = re.search(r"\{.*\}", raw_out, re.DOTALL)
         if json_match:
             return json.loads(json_match.group(0))
-    except Exception as e:
-        print(f"AI Entry Plan Error: {e}")
+    except Exception:
+        pass
 
     return {
         "model": "AI Fallback - Range Watch",
@@ -489,30 +514,16 @@ def get_ai_entry_plan(asset_name, spot_price, user_sup, user_res, pivot, rsi, in
 
 def get_ai_mistake_review(trades_df: pd.DataFrame) -> str:
     if trades_df.empty:
-        return "ഇതുവരെ ജേണലിൽ ട്രേഡുകളൊന്നുമില്ല. കുറച്ച് വെർച്വൽ ട്രേഡുകൾ രേഖപ്പെടുത്തിയ ശേഷം AI റിവ്യൂ നോക്കാം."
-
-    sample_rows = trades_df.head(10)[
-        ["trade_date", "asset", "setup_model", "option_bias", "entry_price", "sl_price", "target_price", "exit_price", "pnl", "followed_rules", "status", "notes"]
-    ].to_dict(orient="records")
-
+        return "ഇതുവരെ ജേണലിൽ ട്രേഡുകളൊന്നുമില്ല."
     if not GROQ_API_KEY:
         wins = int((trades_df["pnl"] > 0).sum())
-        rule_yes = int((trades_df["followed_rules"] == "YES").sum())
-        return (
-            f"* **നല്ല കാര്യം:** {rule_yes} ട്രേഡുകളിൽ നിയമങ്ങൾ പാലിച്ചു; വിജയിച്ച ട്രേഡുകൾ: {wins}.\n"
-            f"* **ശ്രദ്ധിക്കേണ്ടത്:** ഓരോ ട്രേഡിനും കൃത്യമായ Stop-Loss നിശ്ചയിച്ച് 1-ട്രേഡ് നിയമം തുടരുക."
-        )
+        return f"* **വിജയിച്ച ട്രേഡുകൾ:** {wins}\n* **നിയമം:** 1-ട്രേഡ് നിയമവും SL-ഉം കർശനമായി പാലിക്കുക."
 
-    prompt = f"""
-    You are a strict, supportive trading coach reviewing virtual study trades in Malayalam.
-    Recent trades data: {json.dumps(sample_rows, default=str)}
-
-    Write a concise review in simple Malayalam with 3 bullet points:
-    1) What went well / discipline strength
-    2) Main mistake or risk to improve
-    3) One concrete rule for the next session
-    Keep it practical and under 120 words. No financial advice disclaimer needed in body.
-    """
+    sample_rows = trades_df.head(10).to_dict(orient="records")
+    prompt = (
+        f"Review these virtual study trades in Malayalam (3 concise bullet points): "
+        f"{json.dumps(sample_rows, default=str)}"
+    )
     try:
         client = Groq(api_key=GROQ_API_KEY)
         resp = client.chat.completions.create(
@@ -529,59 +540,55 @@ def get_ai_mistake_review(trades_df: pd.DataFrame) -> str:
 def run_ai_trading_team(asset_name, price, rsi, ind, news_sentiment):
     if not GROQ_API_KEY:
         return {"final_decision": "WAIT", "reason": "API Key Missing.", "analyst": "No API Key", "risk": "No API Key"}
-
     client = Groq(api_key=GROQ_API_KEY)
-    
     try:
-        # 1. Analyst Agent
-        analyst_prompt = f"Analyze {asset_name} at price {price:.2f}. RSI is {rsi:.1f}. EMA9 is {ind['ema9']:.2f} and EMA21 is {ind['ema21']:.2f}. Give a 1-sentence technical trend view in Malayalam."
-        analyst_resp = client.chat.completions.create(model=TEXT_GROQ_MODEL, messages=[{"role":"user", "content": analyst_prompt}], max_tokens=60)
-        analyst_view = analyst_resp.choices[0].message.content.strip()
-
-        # 2. Risk Manager Agent
-        risk_prompt = f"Given RSI {rsi:.1f} for {asset_name}, is it safe to trade right now? (If RSI > 75, it's risky. If RSI < 30, it's oversold). Reply in 1 sentence in Malayalam."
-        risk_resp = client.chat.completions.create(model=TEXT_GROQ_MODEL, messages=[{"role":"user", "content": risk_prompt}], max_tokens=60)
-        risk_view = risk_resp.choices[0].message.content.strip()
-
-        # 3. Trader Agent
-        trader_prompt = f"""
-        You are the Head Trader. Make a final decision (BUY, SELL, WAIT) for {asset_name}.
-        Analyst View: {analyst_view}
-        Risk Manager View: {risk_view}
-        News Sentiment: {news_sentiment}
-        
-        Reply ONLY in JSON format: {{"decision": "BUY", "reason": "Short Malayalam reason"}}
-        """
-        trader_resp = client.chat.completions.create(model=TEXT_GROQ_MODEL, messages=[{"role":"user", "content": trader_prompt}], max_tokens=100)
-        
-        raw_out = (trader_resp.choices[0].message.content or "").strip()
-        json_match = re.search(r"\{.*\}", raw_out, re.DOTALL)
-        
-        final_decision = "WAIT"
-        final_reason = "AI could not decide."
-        
-        if json_match:
-            try:
-                parsed = json.loads(json_match.group(0))
-                final_decision = parsed.get("decision", "WAIT")
-                final_reason = parsed.get("reason", "No reason provided.")
-            except:
-                pass
-
+        analyst_view = (
+            client.chat.completions.create(
+                model=TEXT_GROQ_MODEL,
+                messages=[{"role": "user", "content": f"Analyze {asset_name} at {price:.2f}, RSI {rsi:.1f}. 1 sentence in Malayalam."}],
+                max_tokens=60,
+            )
+            .choices[0]
+            .message.content.strip()
+        )
+        risk_view = (
+            client.chat.completions.create(
+                model=TEXT_GROQ_MODEL,
+                messages=[{"role": "user", "content": f"Risk check for {asset_name} RSI {rsi:.1f}. 1 sentence in Malayalam."}],
+                max_tokens=60,
+            )
+            .choices[0]
+            .message.content.strip()
+        )
+        trader_raw = (
+            client.chat.completions.create(
+                model=TEXT_GROQ_MODEL,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Decide BUY, SELL, or WAIT for {asset_name}. Analyst: {analyst_view}. "
+                            f"Risk: {risk_view}. News: {news_sentiment}. Reply ONLY JSON: "
+                            f'{{"decision": "WAIT", "reason": "Short Malayalam reason"}}'
+                        ),
+                    }
+                ],
+                max_tokens=100,
+            )
+            .choices[0]
+            .message.content
+            or ""
+        ).strip()
+        m = re.search(r"\{.*\}", trader_raw, re.DOTALL)
+        parsed = json.loads(m.group(0)) if m else {}
         return {
             "analyst": analyst_view,
             "risk": risk_view,
-            "final_decision": final_decision,
-            "reason": final_reason
+            "final_decision": parsed.get("decision", "WAIT"),
+            "reason": parsed.get("reason", "No reason provided."),
         }
-        
     except Exception as e:
-        return {
-            "analyst": "Error analyzing trend.",
-            "risk": "Error analyzing risk.",
-            "final_decision": "ERROR",
-            "reason": f"AI Error: {str(e)}"
-        }
+        return {"analyst": "Error", "risk": "Error", "final_decision": "ERROR", "reason": str(e)}
 
 
 @st.cache_data(ttl=55)
@@ -606,11 +613,7 @@ def get_market_advisor(selected_symbols: dict) -> list:
             gain = delta.where(delta > 0, 0.0).rolling(window=14).mean()
             loss = (-delta.where(delta < 0, 0.0)).rolling(window=14).mean()
             last_loss = float(loss.iloc[-1])
-            if last_loss == 0:
-                rsi = 100.0
-            else:
-                rs = float(gain.iloc[-1]) / last_loss
-                rsi = 100.0 - (100.0 / (1.0 + rs))
+            rsi = 100.0 if last_loss == 0 else 100.0 - (100.0 / (1.0 + float(gain.iloc[-1]) / last_loss))
 
             ind = calculate_extra_indicators(df)
             ai_decision = get_ai_trading_signal(name, last_p, rsi, pivot, s1, r1, prev_close, ind)
@@ -631,35 +634,31 @@ def get_market_advisor(selected_symbols: dict) -> list:
                 else:
                     signal, sl_val, tgt_val = "WAIT", s1, r1
 
-            if signal == "BUY":
-                color, icon = "#00FF88", "🚀"
-            elif signal == "SELL":
-                color, icon = "#FF4B4B", "📉"
-            else:
-                color, icon = "#FFD700", "⚖️"
-
+            color, icon = ("#00FF88", "🚀") if signal == "BUY" else ("#FF4B4B", "📉") if signal == "SELL" else ("#FFD700", "⚖️")
             chg_pct = ((last_p - prev_close) / prev_close) * 100 if prev_close else 0.0
 
-            results.append({
-                "name": name,
-                "symbol": sym,
-                "price": last_p,
-                "chg_pct": chg_pct,
-                "signal": signal,
-                "reason": reason,
-                "rsi": rsi,
-                "pivot": pivot,
-                "s1": s1,
-                "r1": r1,
-                "sl": sl_val,
-                "target": tgt_val,
-                "color": color,
-                "icon": icon,
-                "indicators": ind,
-                "history": ind["df"].tail(60).reset_index(),
-            })
-        except Exception as e:
-            print(f"Data Error ({name}): {e}")
+            results.append(
+                {
+                    "name": name,
+                    "symbol": sym,
+                    "price": last_p,
+                    "chg_pct": chg_pct,
+                    "signal": signal,
+                    "reason": reason,
+                    "rsi": rsi,
+                    "pivot": pivot,
+                    "s1": s1,
+                    "r1": r1,
+                    "sl": sl_val,
+                    "target": tgt_val,
+                    "color": color,
+                    "icon": icon,
+                    "indicators": ind,
+                    "history": ind["df"].tail(60).reset_index(),
+                }
+            )
+        except Exception:
+            continue
     return results
 
 
@@ -667,8 +666,8 @@ def get_market_advisor(selected_symbols: dict) -> list:
 init_db()
 
 if not st.session_state.auth:
-    st.markdown('<div style="text-align:center; padding-top:50px;"><h1>🔐 PAICHI AI TRADING TERMINAL v16.0</h1></div>', unsafe_allow_html=True)
-    col1, col2, col3 = st.columns([1, 2, 1])
+    st.markdown('<div style="text-align:center; padding-top:50px;"><h1>🔐 PAICHI AI TRADING TERMINAL v16.1</h1></div>', unsafe_allow_html=True)
+    _, col2, _ = st.columns([1, 2, 1])
     with col2:
         u = st.text_input("Username").strip().lower()
         p = st.text_input("Password", type="password")
@@ -685,40 +684,47 @@ else:
     now_gst = datetime.now(GST)
     ist_now = now_ist.strftime("%d %b %Y | %I:%M:%S %p IST")
     gst_now = now_gst.strftime("%I:%M %p GST")
+    kill_locked = get_kill_switch_status()
 
-    st.markdown(f"""
+    st.markdown(
+        f"""
         <div class="terminal-banner">
-            <span style="font-size:24px; color:#FFD700; font-weight:800;">🚀 PAICHI AI TRADING TERMINAL v16.0</span><br>
+            <span style="font-size:24px; color:#FFD700; font-weight:800;">🚀 PAICHI AI TRADING TERMINAL v16.1</span><br>
             <span style="font-size:13px; color:#E0B0FF;">Welcome, {curr_user.capitalize()} | 🕒 {ist_now} ({gst_now})</span>
         </div>
-    """, unsafe_allow_html=True)
+    """,
+        unsafe_allow_html=True,
+    )
 
-    # --- SIDEBAR MENU ---
     st.sidebar.subheader("📌 Navigation Menu")
-    app_mode = st.sidebar.radio("Go to", ["📊 Market Signals", "🔍 Search Stock", "🧠 AI Team Planner", "📈 Chart & Levels", "📝 Trading Journal", "⚙️ Settings"])
-    
-    # 🆕 Live News Feed in Sidebar
+    app_mode = st.sidebar.radio(
+        "Go to",
+        ["📊 Market Signals", "🔍 Search Stock", "🧠 AI Team Planner", "📈 Chart & Levels", "📝 Trading Journal", "⚙️ Settings"],
+    )
+
     st.sidebar.markdown("---")
     st.sidebar.subheader("📰 Live Market News")
     with st.sidebar:
         with st.spinner("Loading News..."):
             news_list = get_market_news()
+            st.session_state.news_list = news_list
             if news_list:
                 for news in news_list:
-                    st.markdown(f"""
+                    st.markdown(
+                        f"""
                         <div style="background: rgba(255,255,255,0.05); padding: 8px; border-radius: 8px; margin-bottom: 8px; border-left: 3px solid #FFD700;">
                             <a href="{news['link']}" target="_blank" style="color: #00BFFF; text-decoration: none; font-size: 13px; font-weight: 600;">{news['title']}</a><br>
                             <span style="color: #aaa; font-size: 10px;">{news['date']}</span>
                         </div>
-                    """, unsafe_allow_html=True)
+                    """,
+                        unsafe_allow_html=True,
+                    )
             else:
                 st.info("No news available right now.")
 
-    # --- GLOBAL DATA FETCHING ---
     if app_mode == "🔍 Search Stock":
         st.sidebar.markdown("---")
-        st.sidebar.subheader("🔍 Search Any Stock")
-        search_ticker = st.sidebar.text_input("Enter Ticker (e.g., AAPL, TSLA, RELIANCE.NS)", value="AAPL").strip().upper()
+        search_ticker = st.sidebar.text_input("Enter Ticker (e.g., RELIANCE.NS)", value="RELIANCE.NS").strip().upper()
         symbols_map = {search_ticker: search_ticker} if search_ticker else {"Nifty 50": "^NSEI"}
     else:
         symbols_map = {"Nifty 50": "^NSEI"}
@@ -727,7 +733,7 @@ else:
         markets = get_market_advisor(symbols_map)
 
     if not markets:
-        st.warning("No data found for this ticker. Please check the symbol (e.g., use .NS for Indian stocks like RELIANCE.NS).")
+        st.warning("No data found for this ticker.")
         st.stop()
 
     chosen = markets[0]
@@ -735,22 +741,17 @@ else:
     hist_df = chosen["history"]
     time_col = "Datetime" if "Datetime" in hist_df.columns else hist_df.columns[0]
 
-    # Market Session Status
+    if kill_locked:
+        st.error("🛑 Kill Switch ACTIVE: ഇന്നത്തേക്ക് ട്രേഡിംഗ് ലോക്ക് ചെയ്തിരിക്കുന്നു (One-Day One Trade discipline).")
+
     sess_info = get_market_session_status(now_ist, chosen_ind["atr"], chosen["price"])
-    if sess_info["banner_type"] == "warning":
-        st.warning(sess_info["message"])
-    elif sess_info["banner_type"] == "success":
-        st.success(sess_info["message"])
-    else:
-        st.info(sess_info["message"])
+    getattr(st, sess_info["banner_type"])(sess_info["message"])
 
-    # --- PAGES ROUTING ---
-
-    # 1. MARKET SIGNALS PAGE
     if app_mode == "📊 Market Signals":
         st.subheader("📊 Live AI Market Signals")
         ind = chosen["indicators"]
-        st.markdown(f"""
+        st.markdown(
+            f"""
             <div class="signal-card" style="border-color: {chosen['color']} !important;">
                 <h3 style="color:#E0B0FF !important; margin-bottom:4px;">{chosen["name"]}</h3>
                 <div style="color:{chosen["color"]} !important; font-size:42px; font-weight:800; line-height:1.1;">{chosen["icon"]} {chosen["signal"]}</div>
@@ -776,27 +777,30 @@ else:
                 </div>
                 <p style="color:#FFD700; font-size:13px; font-style:italic; margin-top:10px;">🧠 {chosen["reason"]}</p>
             </div>
-        """, unsafe_allow_html=True)
+        """,
+            unsafe_allow_html=True,
+        )
 
-        if chosen["rsi"] >= 75:
-            st.warning(f"⚠️ Overbought Caution (RSI: {chosen['rsi']:.1f}) — Pullback / Profit booking സാധ്യത ശ്രദ്ധിക്കുക.")
-        elif chosen["rsi"] <= 25:
-            st.warning(f"⚠️ Oversold Caution (RSI: {chosen['rsi']:.1f}) — Bounce സാധ്യത ശ്രദ്ധിക്കുക.")
-        
-        if news_list:
-            sentiment = get_news_sentiment(news_list)
-            st.info(f"🧠 **AI News Sentiment:** {sentiment}")
-        
-        if st.button("📲 Send WhatsApp Alert"):
+        active_news = st.session_state.news_list
+        if active_news:
+            st.info(f"🧠 **AI News Sentiment:** {get_news_sentiment(active_news)}")
+
+        sig_key = f"{now_ist.strftime('%Y-%m-%d')}_{chosen['name']}_{chosen['signal']}"
+        if st.session_state.auto_wa_alerts and chosen["signal"] in ["BUY", "SELL"] and st.session_state.last_wa_signal_key != sig_key:
             auto_msg = f"🚀 *PAICHI SIGNAL*\nAsset: {chosen['name']}\nSignal: {chosen['signal']}\nPrice: {chosen['price']:.2f}"
             if send_callmebot_whatsapp(auto_msg):
-                st.success("Alert Sent!")
+                st.session_state.last_wa_signal_key = sig_key
+                st.toast("Auto WhatsApp alert sent!")
 
-    # 2. AI TEAM PLANNER PAGE
+        if st.button("📲 Send WhatsApp Alert"):
+            msg = f"🚀 *PAICHI SIGNAL*\nAsset: {chosen['name']}\nSignal: {chosen['signal']}\nPrice: {chosen['price']:.2f}"
+            if send_callmebot_whatsapp(msg):
+                st.success("Alert Sent!")
+            else:
+                st.warning("WhatsApp secrets configure ചെയ്യുക (WA_PHONE, WA_API_KEY).")
+
     elif app_mode == "🧠 AI Team Planner":
         st.subheader("🤖 AI Setup & Entry Agent")
-        
-        # --- ഭാഗം 1: മാനുവൽ എൻട്രി പ്ലാനർ ---
         m_col1, m_col2, m_col3 = st.columns(3)
         with m_col1:
             user_sup = st.number_input("Your Chart Support Level", value=round(chosen["s1"], 1), step=5.0)
@@ -808,15 +812,14 @@ else:
         if st.button("🧠 Generate AI Plan"):
             with st.spinner("Analyzing..."):
                 st.session_state.last_entry_plan = get_ai_entry_plan(
-                    asset_name=chosen["name"], spot_price=chosen["price"],
-                    user_sup=float(user_sup), user_res=float(user_res),
-                    pivot=chosen["pivot"], rsi=chosen["rsi"],
-                    ind=chosen_ind, trade_dir=trade_dir,
+                    chosen["name"], chosen["price"], float(user_sup), float(user_res),
+                    chosen["pivot"], chosen["rsi"], chosen_ind, trade_dir,
                 )
 
         if st.session_state.last_entry_plan:
             plan = st.session_state.last_entry_plan
-            st.markdown(f"""
+            st.markdown(
+                f"""
                 <div class="signal-card" style="text-align:left;">
                     <h3 style="color:#FFD700 !important;">🧠 AI Plan</h3>
                     <p><b>Setup Model:</b> {plan.get('model', '-')} | <b>Option Bias:</b> {plan.get('option_bias', '-')}</p>
@@ -824,26 +827,18 @@ else:
                     <p><b>Stop-Loss (SL):</b> <code>{plan.get('sl', '-')}</code> | <b>Target:</b> <code>{plan.get('target', '-')}</code></p>
                     <p style="color:#E0B0FF;"><b>Checklist:</b> {plan.get('checklist', '-')}</p>
                 </div>
-            """, unsafe_allow_html=True)
+            """,
+                unsafe_allow_html=True,
+            )
 
-        # --- ഭാഗം 2: Multi-Agent Trading Team (AI ഏജന്റ്) ---
         st.markdown("---")
         st.subheader("👥 Multi-Agent Trading Team Analysis")
-        st.write("ഇവിടെ വിവിധ AI ഏജന്റുകൾ ചേർന്ന് ഒരു ടീമായി ട്രേഡിംഗ് തീരുമാനം എടുക്കുന്നു.")
-        
         if st.button("🚀 Run AI Trading Team"):
             with st.spinner("AI ടീം വിശകലനം ചെയ്യുന്നു..."):
-                news_list = get_market_news()
-                sentiment = get_news_sentiment(news_list) if news_list else "Neutral"
-                
-                team_result = run_ai_trading_team(
-                    chosen["name"], chosen["price"], chosen["rsi"], chosen_ind, sentiment
-                )
-                
-                if "error" in team_result:
-                    st.error(team_result["error"])
-                else:
-                    st.markdown(f"""
+                sentiment = get_news_sentiment(st.session_state.news_list) if st.session_state.news_list else "Neutral"
+                team_result = run_ai_trading_team(chosen["name"], chosen["price"], chosen["rsi"], chosen_ind, sentiment)
+                st.markdown(
+                    f"""
                     <div class="signal-card" style="text-align:left; border-color: #FFD700 !important;">
                         <h3 style="color:#FFD700 !important;">🧠 Final Team Decision: {team_result['final_decision']}</h3>
                         <p><b>📊 Analyst View:</b> {team_result['analyst']}</p>
@@ -851,77 +846,86 @@ else:
                         <p><b>📰 News Sentiment:</b> {sentiment}</p>
                         <p style="color:#E0B0FF;"><b>💡 Final Reason:</b> {team_result['reason']}</p>
                     </div>
-                    """, unsafe_allow_html=True)
+                """,
+                    unsafe_allow_html=True,
+                )
 
-    # 3. CHART & LEVELS PAGE
     elif app_mode == "📈 Chart & Levels":
         st.subheader(f"{chosen['name']} Chart & Levels")
-        
-        fig = go.Figure(data=[
-            go.Candlestick(
-                x=hist_df[time_col], open=hist_df["Open"], high=hist_df["High"],
-                low=hist_df["Low"], close=hist_df["Close"], name=chosen["name"],
-            )
-        ])
-        if "EMA9" in hist_df.columns:
-            fig.add_trace(go.Scatter(x=hist_df[time_col], y=hist_df["EMA9"], mode="lines", name="EMA 9", line=dict(color="#00BFFF", width=1.2)))
-        if "EMA21" in hist_df.columns:
-            fig.add_trace(go.Scatter(x=hist_df[time_col], y=hist_df["EMA21"], mode="lines", name="EMA 21", line=dict(color="#FFA500", width=1.2)))
-        
-        if "VWAP" in hist_df.columns:
-            fig.add_trace(go.Scatter(x=hist_df[time_col], y=hist_df["VWAP"], mode="lines", name="VWAP", line=dict(color="#FF00FF", width=1.5, dash='dot')))
-
-        if "SuperTrend" in hist_df.columns:
-            fig.add_trace(go.Scatter(x=hist_df[time_col], y=hist_df["SuperTrend"], mode="lines", name="SuperTrend", line=dict(color="#FFD700", width=2)))
+        fig = go.Figure(
+            data=[
+                go.Candlestick(
+                    x=hist_df[time_col], open=hist_df["Open"], high=hist_df["High"],
+                    low=hist_df["Low"], close=hist_df["Close"], name=chosen["name"],
+                )
+            ]
+        )
+        for col_name, label, color, dash in [
+            ("EMA9", "EMA 9", "#00BFFF", "solid"),
+            ("EMA21", "EMA 21", "#FFA500", "solid"),
+            ("VWAP", "VWAP", "#FF00FF", "dot"),
+            ("SuperTrend", "SuperTrend", "#FFD700", "solid"),
+        ]:
+            if col_name in hist_df.columns:
+                fig.add_trace(go.Scatter(x=hist_df[time_col], y=hist_df[col_name], mode="lines", name=label, line=dict(color=color, width=1.4, dash=dash)))
 
         fig.add_hline(y=chosen["r1"], line_dash="dash", line_color="#00FF88", annotation_text="R1 Resistance")
         fig.add_hline(y=chosen["s1"], line_dash="dash", line_color="#FF4B4B", annotation_text="S1 Support")
         fig.add_hline(y=chosen["pivot"], line_dash="dot", line_color="#FFD700", annotation_text="Pivot")
-
-        fig.update_layout(
-            title=f"{chosen['name']} 5-Min Chart (EMA, VWAP, SuperTrend)",
-            xaxis_rangeslider_visible=False, template="plotly_dark",
-            height=500, margin=dict(l=10, r=10, t=40, b=10),
-        )
+        fig.update_layout(xaxis_rangeslider_visible=False, template="plotly_dark", height=500, margin=dict(l=10, r=10, t=40, b=10))
         st.plotly_chart(fig, use_container_width=True)
 
-    # 4. TRADING JOURNAL PAGE
     elif app_mode == "📝 Trading Journal":
         st.subheader("✅ Pre-Trade Checklist & Journal")
+        j_df = get_journal_df()
+        today_str = now_ist.strftime("%Y-%m-%d")
+        today_count = int((j_df["trade_date"] == today_str).sum()) if not j_df.empty else 0
+        st.caption(f"ഇന്നത്തെ ട്രേഡുകൾ: {today_count} / 1 (One-Day One Trade rule)")
+
         c1, c2, c3, c4 = st.columns(4)
-        chk1 = c1.checkbox("S/R marked")
-        chk2 = c2.checkbox("SL set")
-        chk3 = c3.checkbox("1-trade rule")
-        chk4 = c4.checkbox("No FOMO")
-        
-        if chk1 and chk2 and chk3 and chk4:
-            st.success("Ready to log trade.")
-        else:
-            st.warning("Complete checklist first.")
+        checklist_ok = all([
+            c1.checkbox("S/R marked"),
+            c2.checkbox("SL set"),
+            c3.checkbox("1-trade rule"),
+            c4.checkbox("No FOMO"),
+        ])
 
         with st.form("journal_entry_form"):
             j_model = st.text_input("Setup Model", value="Study Setup")
+            j_bias = st.selectbox("Option Bias", ["CE", "PE"])
             j_entry = st.number_input("Entry Level", min_value=0.01, value=float(chosen["price"]), step=5.0)
-            j_qty = st.number_input("Quantity", min_value=1, value=75, step=1)
+            j_qty = st.number_input("Quantity", min_value=1, value=NIFTY_LOT_SIZE, step=1)
             if st.form_submit_button("💾 Log Trade"):
-                add_journal_trade(curr_user, chosen["name"], j_model, "CE", float(j_entry), 0.0, 0.0, int(j_qty), "YES", "")
-                st.success("Logged!")
-                st.rerun()
+                if kill_locked:
+                    st.error("Kill Switch സജീവമാണ് — പുതിയ ട്രേഡ് ലോഗ് ചെയ്യാനാവില്ല.")
+                elif not checklist_ok:
+                    st.warning("4 ചെക്ക്‌ലിസ്റ്റ് പോയിന്റുകളും പൂർത്തിയാക്കുക.")
+                else:
+                    add_journal_trade(curr_user, chosen["name"], j_model, j_bias, float(j_entry), 0.0, 0.0, int(j_qty), "YES", "")
+                    st.success("Logged!")
+                    st.rerun()
 
-        j_df = get_journal_df()
         if not j_df.empty:
+            open_trades = j_df[j_df["status"] == "OPEN"]
+            if not open_trades.empty:
+                with st.form("close_trade_form"):
+                    sel_id = st.selectbox("Close OPEN Trade ID", open_trades["id"].tolist())
+                    exit_p = st.number_input("Exit Price", min_value=0.01, value=float(chosen["price"]), step=1.0)
+                    if st.form_submit_button("✅ Close Trade & Calculate P&L"):
+                        gross = close_journal_trade(int(sel_id), float(exit_p))
+                        net = estimate_basic_net_pnl(gross)
+                        st.success(f"Closed! Gross P&L: ₹{gross:,.2f} | Est. Basic Net P&L: ₹{net:,.2f}")
+                        st.rerun()
             st.dataframe(j_df, use_container_width=True)
-            
+
         if st.button("🔍 Generate AI Review"):
-             with st.spinner("Reviewing..."):
+            with st.spinner("Reviewing..."):
                 st.markdown(get_ai_mistake_review(j_df))
 
-    # 5. SETTINGS PAGE
     elif app_mode == "⚙️ Settings":
         st.subheader("⚙️ Terminal Controls")
-        auto_wa_alerts = st.toggle("📲 Enable WhatsApp Signal Alerts", value=True)
-        
-        kill_locked = get_kill_switch_status()
+        st.session_state.auto_wa_alerts = st.toggle("📲 Enable Auto WhatsApp Signal Alerts", value=st.session_state.auto_wa_alerts)
+
         if kill_locked:
             st.error("🛑 Kill Switch ACTIVE")
             if st.button("🔓 Unlock"):
