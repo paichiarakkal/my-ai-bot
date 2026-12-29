@@ -1073,4 +1073,4 @@ else:
             st.rerun()
         if st.button("Logout"):
             st.session_state.auth = False
-            st.rerun()
+            st.rerun() 
