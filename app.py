@@ -27,7 +27,7 @@ UPSTOX_BASIC_ORDER_FEE = 20.0  # ₹20 per order (round-trip ≈ ₹40)
 WA_PHONE = st.secrets.get("WA_PHONE", "")
 WA_API_KEY = st.secrets.get("WA_API_KEY", "")
 GROQ_API_KEY = st.secrets.get("GROQ_API_KEY", "")
-TEXT_GROQ_MODEL = "openai/gpt-oss-120b"
+TEXT_GROQ_MODEL = st.secrets.get("GROQ_MODEL", "openai/gpt-oss-120b")
 
 USERS = dict(
     st.secrets.get(
@@ -50,6 +50,7 @@ MARKET_MAP = {
     "INDIA VIX": "^INDIAVIX",
     "CRUDEOIL": "CL=F",
     "CRUDE OIL": "CL=F",
+    "CRUDOIL": "CL=F",
     "WTI": "CL=F",
     "BRENT": "BZ=F",
     "GOLD": "GC=F",
@@ -325,6 +326,7 @@ for key, default in [
     ("user", ""),
     ("current_mode", "📊 Signals"),
     ("auto_refresh_enabled", False),
+    ("use_ai_signal_in_advisor", False),
     ("last_entry_plan", None),
     ("auto_wa_alerts", True),
     ("aplus_strict", True),
@@ -519,6 +521,7 @@ def get_ai_mistake_review(trades_df: pd.DataFrame) -> str:
         return f"Review error: {e}"
 
 
+@st.cache_data(ttl=120)
 def get_market_quote(ticker: str) -> dict:
     """സ്റ്റോക്ക്, ഇൻഡക്സ്, കമ്മോഡിറ്റി എന്നിവയുടെ യഥാർത്ഥ വിലയും ഇൻഡിക്കേറ്ററുകളും കണക്കാക്കുന്നു."""
     clean = ticker.strip().upper()
@@ -597,6 +600,22 @@ def get_market_quote(ticker: str) -> dict:
     }
 
 
+def format_direct_quote_fallback(quote: dict, note: str = "") -> str:
+    if quote.get("error"):
+        return f"⚠️ **DECISION: HOLD** — `{quote.get('symbol')}`: {quote.get('error')}"
+    header = f"{note}\n\n" if note else ""
+    return (
+        f"{header}**DECISION: {quote.get('decision', 'HOLD')}**\n"
+        f"- Symbol: `{quote.get('symbol')}` ({quote.get('currency')})\n"
+        f"- Price: `{quote.get('current_price')}` ({quote.get('chg_pct'):+.2f}%) | Prev: `{quote.get('previous_close')}`\n"
+        f"- EMA9 / EMA21: `{quote.get('ema9')}` / `{quote.get('ema21')}`\n"
+        f"- VWAP: `{quote.get('vwap')}` | SuperTrend: `{quote.get('supertrend')}`\n"
+        f"- RSI(14): `{quote.get('rsi14')}` | ATR(14): `{quote.get('atr14')}`\n"
+        f"- Votes: Bull `{quote.get('bull_checks')}` | Bear `{quote.get('bear_checks')}`\n\n"
+        f"പഠനത്തിനുള്ള സിഗ്നൽ ചെക്ക്‌ലിസ്റ്റ് മാത്രം; അന്തിമ തീരുമാനം നിങ്ങളുടേതാണ്."
+    )
+
+
 MARKET_TOOLS = [
     {
         "type": "function",
@@ -617,8 +636,13 @@ MARKET_TOOLS = [
 
 def run_stock_ai_agent(user_query: str, risk_context: str = "") -> str:
     client = get_groq_client()
+    quote = get_market_quote(user_query)
+
     if not client:
-        return "⚠️ `GROQ_API_KEY` Streamlit Secrets-ൽ സജ്ജീകരിച്ചിട്ടില്ല."
+        return format_direct_quote_fallback(
+            quote,
+            note="⚠️ `GROQ_API_KEY` സജ്ജീകരിച്ചിട്ടില്ല. നേരിട്ടുള്ള മാർക്കറ്റ് ഡാറ്റ:",
+        )
 
     system_prompt = (
         "ചോദ്യം ചോദിക്കരുത്. ടൂളിൽ നിന്ന് കിട്ടിയ കൃത്യമായ അക്കങ്ങൾ മാത്രം ഉപയോഗിക്കുക; "
@@ -634,40 +658,52 @@ def run_stock_ai_agent(user_query: str, risk_context: str = "") -> str:
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_query},
     ]
-    response = client.chat.completions.create(
-        model=TEXT_GROQ_MODEL,
-        messages=messages,
-        tools=MARKET_TOOLS,
-        tool_choice="auto",
-        temperature=0.0,
-    )
-    response_message = response.choices[0].message
-    tool_calls = response_message.tool_calls
-    if tool_calls:
-        messages.append(response_message)
-        for tool_call in tool_calls:
-            args = json.loads(tool_call.function.arguments or "{}")
-            ticker = args.get("ticker", "NIFTY")
-            quote = get_market_quote(ticker=ticker)
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_call.id,
-                    "name": tool_call.function.name,
-                    "content": json.dumps(quote),
-                }
-            )
-        final_response = client.chat.completions.create(
+    try:
+        response = client.chat.completions.create(
             model=TEXT_GROQ_MODEL,
             messages=messages,
+            tools=MARKET_TOOLS,
+            tool_choice="auto",
             temperature=0.0,
         )
-        return clean_markdown_text(final_response.choices[0].message.content or "")
-    return clean_markdown_text(response_message.content or "")
+        response_message = response.choices[0].message
+        tool_calls = response_message.tool_calls
+        if tool_calls:
+            messages.append(response_message)
+            for tool_call in tool_calls:
+                args = json.loads(tool_call.function.arguments or "{}")
+                ticker = args.get("ticker", user_query)
+                q = get_market_quote(ticker=ticker)
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tool_call.id,
+                        "name": tool_call.function.name,
+                        "content": json.dumps(q),
+                    }
+                )
+            final_response = client.chat.completions.create(
+                model=TEXT_GROQ_MODEL,
+                messages=messages,
+                temperature=0.0,
+            )
+            return clean_markdown_text(final_response.choices[0].message.content or "")
+        return clean_markdown_text(response_message.content or "")
+    except Exception as e:
+        err_str = str(e)
+        if "429" in err_str or "rate_limit" in err_str.lower():
+            return format_direct_quote_fallback(
+                quote,
+                note="⚠️ Groq Daily Limit തീർന്നു (429). നേരിട്ടുള്ള മാർക്കറ്റ് ഡാറ്റ:",
+            )
+        return format_direct_quote_fallback(
+            quote,
+            note=f"⚠️ AI താൽക്കാലികമായി ലഭ്യമല്ല ({err_str[:80]}). നേരിട്ടുള്ള ഡാറ്റ:",
+        )
 
 
 @st.cache_data(ttl=180)
-def get_market_advisor(selected_symbols: dict, strict_mode: bool) -> list:
+def get_market_advisor(selected_symbols: dict, strict_mode: bool, use_ai: bool = False) -> list:
     results = []
     for name, sym in selected_symbols.items():
         try:
@@ -683,7 +719,7 @@ def get_market_advisor(selected_symbols: dict, strict_mode: bool) -> list:
             loss = (-delta.where(delta < 0, 0.0)).rolling(14).mean()
             rsi = 100.0 if float(loss.iloc[-1]) == 0 else 100.0 - (100.0 / (1.0 + float(gain.iloc[-1]) / float(loss.iloc[-1])))
             ind = calculate_extra_indicators(df)
-            ai_dec = get_ai_trading_signal(name, last_p, rsi, pivot, s1, r1, prev_close, ind)
+            ai_dec = get_ai_trading_signal(name, last_p, rsi, pivot, s1, r1, prev_close, ind) if use_ai else None
             if isinstance(ai_dec, dict):
                 raw_sig = str(ai_dec.get("signal", "WAIT")).upper()
                 reason = str(ai_dec.get("reason", "AI check"))
@@ -750,7 +786,11 @@ else:
                 unsafe_allow_html=True,
             )
 
-    markets = get_market_advisor({"Nifty 50": "^NSEI"}, st.session_state.aplus_strict)
+    markets = get_market_advisor(
+        {"Nifty 50": "^NSEI"},
+        st.session_state.aplus_strict,
+        use_ai=st.session_state.use_ai_signal_in_advisor,
+    )
     if app_mode not in ("🧮 Calculator", "🤖 AI Agent"):
         if not markets:
             st.warning("No market data.")
@@ -888,6 +928,7 @@ else:
 
     elif app_mode == "🤖 AI Agent":
         st.header("📈 Stock, Index & Commodity AI Agent (Groq)")
+        st.caption(f"Model: `{TEXT_GROQ_MODEL}` | Groq limit തീർന്നാലും നേരിട്ടുള്ള ഡാറ്റ ലഭിക്കും.")
         user_query = st.text_input(
             "ഏത് സ്റ്റോക്ക് / ഇൻഡക്സ് / കമ്മോഡിറ്റിയെക്കുറിച്ചാണ് അറിയേണ്ടത്? (ഉദാ: NIFTY, BANKNIFTY, CRUDEOIL, RELIANCE.NS)"
         )
@@ -898,10 +939,7 @@ else:
         )
         if st.button("വിശകലനം ചെയ്യുക") and user_query:
             with st.spinner("ഡാറ്റ ശേഖരിക്കുന്നു..."):
-                try:
-                    answer = run_stock_ai_agent(user_query, risk_context=risk_ctx)
-                except Exception as e:
-                    answer = f"AI Agent error: {e}"
+                answer = run_stock_ai_agent(user_query, risk_context=risk_ctx)
                 save_ai_history(curr_user, user_query, answer)
 
         history_rows = get_ai_history(curr_user, limit=10)
@@ -920,6 +958,10 @@ else:
         st.session_state.auto_refresh_enabled = st.toggle(
             "🔄 Auto Refresh (Signals only, 5 min)",
             value=st.session_state.auto_refresh_enabled,
+        )
+        st.session_state.use_ai_signal_in_advisor = st.toggle(
+            "🤖 Use Groq AI inside Signals Advisor (uses quota)",
+            value=st.session_state.use_ai_signal_in_advisor,
         )
         st.session_state.aplus_strict = st.toggle("🎯 Enable A+ Strict Filter", value=st.session_state.aplus_strict)
         st.session_state.auto_wa_alerts = st.toggle("📲 Auto WhatsApp Alerts", value=st.session_state.auto_wa_alerts)
