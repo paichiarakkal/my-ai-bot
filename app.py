@@ -41,6 +41,25 @@ USERS = dict(
     )
 )
 
+MARKET_MAP = {
+    "NIFTY": "^NSEI",
+    "NIFTY 50": "^NSEI",
+    "BANKNIFTY": "^NSEBANK",
+    "BANK NIFTY": "^NSEBANK",
+    "FINNIFTY": "NIFTY_FIN_SERVICE.NS",
+    "SENSEX": "^BSESN",
+    "INDIA VIX": "^INDIAVIX",
+    "CRUDEOIL": "CL=F",
+    "CRUDE OIL": "CL=F",
+    "WTI": "CL=F",
+    "BRENT": "BZ=F",
+    "GOLD": "GC=F",
+    "SILVER": "SI=F",
+    "NATURAL GAS": "NG=F",
+    "USDINR": "USDINR=X",
+    "AEDINR": "AEDINR=X",
+}
+
 
 # --- 2. DATABASE & PERMANENT MEMORY ---
 def init_db():
@@ -177,7 +196,7 @@ def get_market_session_status(now_ist: datetime, atr_val: float, spot_price: flo
         status, banner_type = "After-Hours", "info"
         msg = "🕒 മാർക്കറ്റ് സമയത്തിന് പുറത്താണ്. ജേണലും AI റിവ്യൂവും പരിശോധിക്കാം."
 
-    if weekday == 3 and t >= time(14, 0):  # Thursday expiry afternoon
+    if weekday == 3 and t >= time(14, 0):
         msg += " | ⏳ Expiry Theta Decay Alert (2 PM+)"
     if atr_pct >= 0.25 and weekday < 5:
         msg += f" | 🔥 High ATR ({atr_val:.1f} pts / {atr_pct:.2f}%)"
@@ -450,36 +469,51 @@ def get_ai_mistake_review(trades_df: pd.DataFrame) -> str:
         return f"Review error: {e}"
 
 
-def get_stock_price(ticker: str) -> str:
-    """ഒരു സ്റ്റോക്കിന്റെ (ഉദാ: AAPL, RELIANCE.NS) നിലവിലെ വിലയും വിവരങ്ങളും നൽകുന്നു."""
-    stock = yf.Ticker(ticker)
+def get_market_quote(ticker: str) -> str:
+    """സ്റ്റോക്ക്, ഇൻഡക്സ് (Nifty, Bank Nifty, Sensex, India VIX), കമ്മോഡിറ്റി (Crude Oil, Gold) വില എടുക്കുന്നു."""
+    clean = ticker.strip().upper()
+    symbol = MARKET_MAP.get(clean, clean)
+
+    stock = yf.Ticker(symbol)
     info = stock.info or {}
+    hist = stock.history(period="2d")
+
+    last_close = float(hist["Close"].iloc[-1]) if not hist.empty else None
+    prev_close = float(hist["Close"].iloc[-2]) if len(hist) >= 2 else info.get("previousClose")
+    currency = info.get("currency") or (
+        "INR"
+        if symbol.startswith("^NSE") or symbol.startswith("^BSE") or symbol.endswith(".NS")
+        else "USD"
+    )
+
     data = {
-        "symbol": ticker.upper(),
-        "name": info.get("shortName"),
-        "current_price": info.get("currentPrice") or info.get("regularMarketPrice"),
-        "previous_close": info.get("previousClose"),
+        "input": ticker,
+        "symbol": symbol,
+        "name": info.get("shortName") or clean,
+        "current_price": info.get("currentPrice") or info.get("regularMarketPrice") or last_close,
+        "previous_close": prev_close,
         "pe_ratio": info.get("trailingPE"),
-        "currency": info.get("currency"),
+        "currency": currency,
     }
     return json.dumps(data)
 
 
-STOCK_TOOLS = [
+MARKET_TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "get_stock_price",
+            "name": "get_market_quote",
             "description": (
-                "ഒരു കമ്പനിയുടെ സ്റ്റോക്ക് ടിക്കർ (ഉദാഹരണത്തിന് AAPL, TSLA, RELIANCE.NS) "
-                "നൽകി നിലവിലെ വിലയും P/E റേഷ്യോയും എടുക്കുക."
+                "സ്റ്റോക്ക്, ഇൻഡക്സ് (NIFTY, BANKNIFTY, SENSEX, INDIA VIX), "
+                "കമ്മോഡിറ്റി (CRUDEOIL, GOLD, SILVER), അല്ലെങ്കിൽ കറൻസി (USDINR, AEDINR) "
+                "വിലയും വിവരങ്ങളും എടുക്കുക."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "ticker": {
                         "type": "string",
-                        "description": "സ്റ്റോക്ക് ടിക്കർ സിംബൽ (ഇന്ത്യൻ സ്റ്റോക്കുകൾക്ക് .NS ചേർക്കുക)",
+                        "description": "സിംബൽ അല്ലെങ്കിൽ പേര് (ഉദാ: NIFTY, BANKNIFTY, SENSEX, CRUDEOIL, GOLD, RELIANCE.NS, AAPL)",
                     }
                 },
                 "required": ["ticker"],
@@ -497,9 +531,10 @@ def run_stock_ai_agent(user_query: str) -> str:
         {
             "role": "system",
             "content": (
-                "നീ ഒരു സ്റ്റോക്ക് മാർക്കറ്റ് അനലിസ്റ്റ് ഏജന്റാണ്. ആവശ്യമുള്ളപ്പോൾ "
-                "ടൂൾ ഉപയോഗിച്ച് കൃത്യമായ വില എടുക്കുക. നിക്ഷേപ ഉപദേശങ്ങൾ "
-                "നൽകരുത്, ഡാറ്റ മാത്രം ലളിതമായി വിശദീകരിക്കുക."
+                "നീ ഒരു മാർക്കറ്റ് അനലിസ്റ്റ് ഏജന്റാണ് (സ്റ്റോക്കുകൾ, ഇൻഡക്സുകൾ, "
+                "ക്രൂഡ് ഓയിൽ / ഗോൾഡ് കമ്മോഡിറ്റികൾ). ആവശ്യമുള്ളപ്പോൾ get_market_quote "
+                "ടൂൾ ഉപയോഗിച്ച് കൃത്യമായ വില എടുക്കുക. നിക്ഷേപ ഉപദേശങ്ങൾ നൽകരുത്, "
+                "ഡാറ്റ മാത്രം ലളിതമായി മലയാളത്തിൽ വിശദീകരിക്കുക."
             ),
         },
         {"role": "user", "content": user_query},
@@ -507,7 +542,7 @@ def run_stock_ai_agent(user_query: str) -> str:
     response = client.chat.completions.create(
         model=TEXT_GROQ_MODEL,
         messages=messages,
-        tools=STOCK_TOOLS,
+        tools=MARKET_TOOLS,
         tool_choice="auto",
     )
     response_message = response.choices[0].message
@@ -516,8 +551,8 @@ def run_stock_ai_agent(user_query: str) -> str:
         messages.append(response_message)
         for tool_call in tool_calls:
             args = json.loads(tool_call.function.arguments or "{}")
-            ticker = args.get("ticker", "AAPL")
-            tool_result = get_stock_price(ticker=ticker)
+            ticker = args.get("ticker", "NIFTY")
+            tool_result = get_market_quote(ticker=ticker)
             messages.append(
                 {
                     "role": "tool",
@@ -751,9 +786,9 @@ else:
             st.info("Status: Trading Allowed (നിയമങ്ങൾ പാലിക്കുക)")
 
     elif app_mode == "🤖 AI Agent":
-        st.header("📈 Stock Market AI Agent (Groq)")
+        st.header("📈 Stock, Index & Commodity AI Agent (Groq)")
         user_query = st.text_input(
-            "ഏത് സ്റ്റോക്കിനെക്കുറിച്ചാണ് അറിയേണ്ടത്? (ഉദാ: Reliance, Apple വില പരിശോധിക്കുക)"
+            "ഏത് സ്റ്റോക്ക് / ഇൻഡക്സ് / കമ്മോഡിറ്റിയെക്കുറിച്ചാണ് അറിയേണ്ടത്? (ഉദാ: NIFTY, BANKNIFTY, SENSEX, CRUDEOIL, GOLD, RELIANCE.NS)"
         )
         if st.button("വിശകലനം ചെയ്യുക") and user_query:
             with st.spinner("ഡാറ്റ ശേഖരിക്കുന്നു..."):
