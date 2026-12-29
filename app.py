@@ -352,7 +352,7 @@ def calculate_extra_indicators(df: pd.DataFrame) -> dict:
     }
 
 
-# --- 6. NEWS & AI ---
+# --- 6. NEWS, AI & TOOL AGENT ---
 @st.cache_data(ttl=300)
 def get_market_news():
     try:
@@ -376,12 +376,18 @@ def get_market_news():
         return []
 
 
+def get_groq_client():
+    if not GROQ_API_KEY:
+        return None
+    return Groq(api_key=GROQ_API_KEY)
+
+
 def get_news_sentiment(news_list):
-    if not news_list or not GROQ_API_KEY:
+    client = get_groq_client()
+    if not news_list or not client:
         return "Neutral"
     titles = "\n".join([f"- {n['title']}" for n in news_list])
     try:
-        client = Groq(api_key=GROQ_API_KEY)
         r = client.chat.completions.create(
             model=TEXT_GROQ_MODEL,
             messages=[{"role": "user", "content": f"Market sentiment in 1 short Malayalam sentence:\n{titles}"}],
@@ -393,7 +399,8 @@ def get_news_sentiment(news_list):
 
 
 def get_ai_trading_signal(asset_name, last_price, rsi, pivot, s1, r1, prev_close, ind):
-    if not GROQ_API_KEY:
+    client = get_groq_client()
+    if not client:
         return None
     prompt = (
         f"Analyze {asset_name} at {last_price:.2f}, RSI {rsi:.1f}, Pivot {pivot:.2f}, S1 {s1:.2f}, R1 {r1:.2f}, "
@@ -401,7 +408,6 @@ def get_ai_trading_signal(asset_name, last_price, rsi, pivot, s1, r1, prev_close
         f'Reply ONLY JSON: {{"signal":"WAIT","sl":{s1:.2f},"target":{r1:.2f},"reason":"Malayalam max 12 words"}}'
     )
     try:
-        client = Groq(api_key=GROQ_API_KEY)
         raw = (
             client.chat.completions.create(
                 model=TEXT_GROQ_MODEL,
@@ -425,10 +431,10 @@ def get_ai_mistake_review(trades_df: pd.DataFrame) -> str:
     closed = trades_df[trades_df["status"] == "CLOSED"]
     gross_sum = float(closed["pnl"].sum()) if not closed.empty else 0.0
     net_sum = estimate_basic_net_pnl(gross_sum)
-    if not GROQ_API_KEY:
+    client = get_groq_client()
+    if not client:
         return f"* **Gross P&L:** ₹{gross_sum:,.2f} | **Est. Net (Basic):** ₹{net_sum:,.2f}"
     try:
-        client = Groq(api_key=GROQ_API_KEY)
         r = client.chat.completions.create(
             model=TEXT_GROQ_MODEL,
             messages=[
@@ -442,6 +448,90 @@ def get_ai_mistake_review(trades_df: pd.DataFrame) -> str:
         return (r.choices[0].message.content or "").strip()
     except Exception as e:
         return f"Review error: {e}"
+
+
+def get_stock_price(ticker: str) -> str:
+    """ഒരു സ്റ്റോക്കിന്റെ (ഉദാ: AAPL, RELIANCE.NS) നിലവിലെ വിലയും വിവരങ്ങളും നൽകുന്നു."""
+    stock = yf.Ticker(ticker)
+    info = stock.info or {}
+    data = {
+        "symbol": ticker.upper(),
+        "name": info.get("shortName"),
+        "current_price": info.get("currentPrice") or info.get("regularMarketPrice"),
+        "previous_close": info.get("previousClose"),
+        "pe_ratio": info.get("trailingPE"),
+        "currency": info.get("currency"),
+    }
+    return json.dumps(data)
+
+
+STOCK_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_stock_price",
+            "description": (
+                "ഒരു കമ്പനിയുടെ സ്റ്റോക്ക് ടിക്കർ (ഉദാഹരണത്തിന് AAPL, TSLA, RELIANCE.NS) "
+                "നൽകി നിലവിലെ വിലയും P/E റേഷ്യോയും എടുക്കുക."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "ticker": {
+                        "type": "string",
+                        "description": "സ്റ്റോക്ക് ടിക്കർ സിംബൽ (ഇന്ത്യൻ സ്റ്റോക്കുകൾക്ക് .NS ചേർക്കുക)",
+                    }
+                },
+                "required": ["ticker"],
+            },
+        },
+    }
+]
+
+
+def run_stock_ai_agent(user_query: str) -> str:
+    client = get_groq_client()
+    if not client:
+        return "⚠️ `GROQ_API_KEY` Streamlit Secrets-ൽ സജ്ജീകരിച്ചിട്ടില്ല."
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "നീ ഒരു സ്റ്റോക്ക് മാർക്കറ്റ് അനലിസ്റ്റ് ഏജന്റാണ്. ആവശ്യമുള്ളപ്പോൾ "
+                "ടൂൾ ഉപയോഗിച്ച് കൃത്യമായ വില എടുക്കുക. നിക്ഷേപ ഉപദേശങ്ങൾ "
+                "നൽകരുത്, ഡാറ്റ മാത്രം ലളിതമായി വിശദീകരിക്കുക."
+            ),
+        },
+        {"role": "user", "content": user_query},
+    ]
+    response = client.chat.completions.create(
+        model=TEXT_GROQ_MODEL,
+        messages=messages,
+        tools=STOCK_TOOLS,
+        tool_choice="auto",
+    )
+    response_message = response.choices[0].message
+    tool_calls = response_message.tool_calls
+    if tool_calls:
+        messages.append(response_message)
+        for tool_call in tool_calls:
+            args = json.loads(tool_call.function.arguments or "{}")
+            ticker = args.get("ticker", "AAPL")
+            tool_result = get_stock_price(ticker=ticker)
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "name": tool_call.function.name,
+                    "content": tool_result,
+                }
+            )
+        final_response = client.chat.completions.create(
+            model=TEXT_GROQ_MODEL,
+            messages=messages,
+        )
+        return final_response.choices[0].message.content or ""
+    return response_message.content or ""
 
 
 @st.cache_data(ttl=55)
@@ -509,10 +599,9 @@ else:
         unsafe_allow_html=True,
     )
 
-    # Calculator മെനു കൂടി ചേർത്തു
     app_mode = st.sidebar.radio(
         "Go to",
-        ["📊 Signals", "📈 Chart", "📝 Journal", "🧮 Calculator", "⚙️ Settings"],
+        ["📊 Signals", "📈 Chart", "📝 Journal", "🧮 Calculator", "🤖 AI Agent", "⚙️ Settings"],
     )
 
     with st.sidebar:
@@ -526,7 +615,7 @@ else:
             )
 
     markets = get_market_advisor({"Nifty 50": "^NSEI"}, st.session_state.aplus_strict)
-    if app_mode != "🧮 Calculator":
+    if app_mode not in ("🧮 Calculator", "🤖 AI Agent"):
         if not markets:
             st.warning("No market data.")
             st.stop()
@@ -615,7 +704,6 @@ else:
     elif app_mode == "🧮 Calculator":
         st.header("🧮 Signal Check & P&L Discipline Calculator")
 
-        # 1. Manual Signal Check
         st.subheader("1. Manual Signal Check (EMA 20, VWAP, RSI)")
         default_price = float(markets[0]["price"]) if markets else 22500.0
         default_vwap = float(markets[0]["indicators"]["vwap"]) if markets else 22480.0
@@ -634,7 +722,6 @@ else:
         else:
             st.info("Bias: No Trade / Sideways (കാത്തിരിക്കുക)")
 
-        # 2. Upstox Brokerage & Net P&L
         st.subheader("2. Net P&L (Upstox ~₹20/order)")
         p1, p2 = st.columns(2)
         orders = p1.number_input("Total Orders (Buy + Sell)", min_value=0, value=2, step=1)
@@ -645,7 +732,6 @@ else:
         st.write(f"Estimated Brokerage: **₹{brokerage:.2f}** (₹20/order)")
         st.write(f"Estimated Net P&L (incl. ~0.1% charges): **₹{net_pnl:,.2f}**")
 
-        # 3. Daily Kill Switch Check
         st.subheader("3. Daily Kill Switch & Target Check")
         k1, k2 = st.columns(2)
         max_loss_calc = k1.number_input("Max Daily Loss Limit (₹)", min_value=0.0, value=float(st.session_state.daily_max_loss), step=100.0)
@@ -663,6 +749,19 @@ else:
                 st.rerun()
         else:
             st.info("Status: Trading Allowed (നിയമങ്ങൾ പാലിക്കുക)")
+
+    elif app_mode == "🤖 AI Agent":
+        st.header("📈 Stock Market AI Agent (Groq)")
+        user_query = st.text_input(
+            "ഏത് സ്റ്റോക്കിനെക്കുറിച്ചാണ് അറിയേണ്ടത്? (ഉദാ: Reliance, Apple വില പരിശോധിക്കുക)"
+        )
+        if st.button("വിശകലനം ചെയ്യുക") and user_query:
+            with st.spinner("ഡാറ്റ ശേഖരിക്കുന്നു..."):
+                try:
+                    answer = run_stock_ai_agent(user_query)
+                    st.write(answer)
+                except Exception as e:
+                    st.error(f"AI Agent error: {e}")
 
     elif app_mode == "⚙️ Settings":
         st.session_state.aplus_strict = st.toggle("🎯 Enable A+ Strict Filter", value=st.session_state.aplus_strict)
