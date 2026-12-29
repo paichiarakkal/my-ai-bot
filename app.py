@@ -96,8 +96,15 @@ def init_db():
     conn.close()
 
 
+def clean_markdown_text(text: str) -> str:
+    text = re.sub(r"-{4,}", "---", text or "")
+    text = re.sub(r"_{4,}", "---", text)
+    return text.strip()
+
+
 def save_ai_history(user_name: str, query: str, answer: str):
     now_str = datetime.now(IST).strftime("%Y-%m-%d %I:%M %p IST")
+    clean_ans = clean_markdown_text(answer)
     conn = sqlite3.connect(DB_FILE)
     cur = conn.cursor()
     cur.execute(
@@ -105,7 +112,7 @@ def save_ai_history(user_name: str, query: str, answer: str):
         INSERT INTO ai_agent_history (created_at, user_name, query, answer)
         VALUES (?, ?, ?, ?)
         """,
-        (now_str, user_name, query, answer),
+        (now_str, user_name, query, clean_ans),
     )
     conn.commit()
     conn.close()
@@ -512,45 +519,82 @@ def get_ai_mistake_review(trades_df: pd.DataFrame) -> str:
         return f"Review error: {e}"
 
 
-def get_market_quote(ticker: str) -> str:
-    """സ്റ്റോക്ക്, ഇൻഡക്സ് (Nifty, Bank Nifty, Sensex, India VIX), കമ്മോഡിറ്റി (Crude Oil, Gold) വില എടുക്കുന്നു."""
+def get_market_quote(ticker: str) -> dict:
+    """സ്റ്റോക്ക്, ഇൻഡക്സ്, കമ്മോഡിറ്റി എന്നിവയുടെ യഥാർത്ഥ വിലയും ഇൻഡിക്കേറ്ററുകളും കണക്കാക്കുന്നു."""
     clean = ticker.strip().upper()
     symbol = MARKET_MAP.get(clean, clean)
 
     stock = yf.Ticker(symbol)
-    hist = stock.history(period="5d")
-    last_close = float(hist["Close"].iloc[-1]) if not hist.empty else None
-    prev_close = float(hist["Close"].iloc[-2]) if len(hist) >= 2 else None
+    df = stock.history(period="5d", interval="5m")
+    if df.empty or len(df) < 20:
+        df = stock.history(period="1mo", interval="1d")
 
-    short_name = clean
-    pe_ratio = None
+    if df.empty:
+        return {"input": ticker, "symbol": symbol, "error": "ഡാറ്റ ലഭ്യമല്ല", "decision": "HOLD"}
+
+    last_close = float(df["Close"].iloc[-1])
+    prev_close = float(df["Close"].iloc[-2]) if len(df) >= 2 else last_close
+    chg_pct = ((last_close - prev_close) / prev_close * 100) if prev_close else 0.0
+
+    delta = df["Close"].diff()
+    gain = delta.where(delta > 0, 0.0).rolling(14).mean()
+    loss = (-delta.where(delta < 0, 0.0)).rolling(14).mean()
+    rsi = 100.0 if float(loss.iloc[-1]) == 0 else 100.0 - (100.0 / (1.0 + float(gain.iloc[-1]) / float(loss.iloc[-1])))
+    if np.isnan(rsi):
+        rsi = 50.0
+
+    ind = calculate_extra_indicators(df) if len(df) >= 22 and "Volume" in df.columns else {
+        "ema9": float(df["Close"].ewm(span=9, adjust=False).mean().iloc[-1]),
+        "ema21": float(df["Close"].ewm(span=21, adjust=False).mean().iloc[-1]),
+        "vwap": last_close,
+        "supertrend": last_close,
+        "trend": 1 if last_close >= prev_close else -1,
+        "atr": float((df["High"] - df["Low"]).tail(14).mean()),
+    }
+
+    bull_checks = sum([
+        last_close >= ind["vwap"],
+        ind["ema9"] >= ind["ema21"],
+        ind["trend"] == 1,
+        45 <= rsi <= 72,
+    ])
+    bear_checks = sum([
+        last_close <= ind["vwap"],
+        ind["ema9"] <= ind["ema21"],
+        ind["trend"] == -1,
+        28 <= rsi <= 58,
+    ])
+
+    if bull_checks >= 3 and bull_checks > bear_checks:
+        decision = "BUY"
+    elif bear_checks >= 3 and bear_checks > bull_checks:
+        decision = "SELL"
+    else:
+        decision = "HOLD"
+
     currency = (
         "INR"
         if symbol.startswith("^NSE") or symbol.startswith("^BSE") or symbol.endswith(".NS")
         else "USD"
     )
-    try:
-        info = stock.info or {}
-        short_name = info.get("shortName") or clean
-        pe_ratio = info.get("trailingPE")
-        currency = info.get("currency") or currency
-        if last_close is None:
-            last_close = info.get("currentPrice") or info.get("regularMarketPrice")
-        if prev_close is None:
-            prev_close = info.get("previousClose")
-    except Exception:
-        pass
 
-    data = {
+    return {
         "input": ticker,
         "symbol": symbol,
-        "name": short_name,
-        "current_price": last_close,
-        "previous_close": prev_close,
-        "pe_ratio": pe_ratio,
+        "current_price": round(last_close, 2),
+        "previous_close": round(prev_close, 2),
+        "chg_pct": round(chg_pct, 2),
+        "ema9": round(ind["ema9"], 2),
+        "ema21": round(ind["ema21"], 2),
+        "vwap": round(ind["vwap"], 2),
+        "supertrend": round(ind["supertrend"], 2),
+        "rsi14": round(rsi, 1),
+        "atr14": round(ind["atr"], 2),
+        "bull_checks": f"{bull_checks}/4",
+        "bear_checks": f"{bear_checks}/4",
+        "decision": decision,
         "currency": currency,
     }
-    return json.dumps(data)
 
 
 MARKET_TOOLS = [
@@ -558,18 +602,11 @@ MARKET_TOOLS = [
         "type": "function",
         "function": {
             "name": "get_market_quote",
-            "description": (
-                "സ്റ്റോക്ക്, ഇൻഡക്സ് (NIFTY, BANKNIFTY, SENSEX, INDIA VIX), "
-                "കമ്മോഡിറ്റി (CRUDEOIL, GOLD, SILVER), അല്ലെങ്കിൽ കറൻസി (USDINR, AEDINR) "
-                "വിലയും വിവരങ്ങളും എടുക്കുക."
-            ),
+            "description": "സ്റ്റോക്ക്, ഇൻഡക്സ് (NIFTY, BANKNIFTY, SENSEX), അല്ലെങ്കിൽ കമ്മോഡിറ്റി (CRUDEOIL, GOLD) ഡാറ്റയും തീരുമാനവും എടുക്കുക.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "ticker": {
-                        "type": "string",
-                        "description": "സിംബൽ അല്ലെങ്കിൽ പേര് (ഉദാ: NIFTY, BANKNIFTY, SENSEX, CRUDEOIL, GOLD, RELIANCE.NS, AAPL)",
-                    }
+                    "ticker": {"type": "string", "description": "സിംബൽ അല്ലെങ്കിൽ പേര്"}
                 },
                 "required": ["ticker"],
             },
@@ -582,15 +619,16 @@ def run_stock_ai_agent(user_query: str, risk_context: str = "") -> str:
     client = get_groq_client()
     if not client:
         return "⚠️ `GROQ_API_KEY` Streamlit Secrets-ൽ സജ്ജീകരിച്ചിട്ടില്ല."
+
     system_prompt = (
-        "നീ ഒരു മാർക്കറ്റ് അനലിസ്റ്റ് ഏജന്റാണ് (സ്റ്റോക്കുകൾ, ഇൻഡക്സുകൾ, ക്രൂഡ് ഓയിൽ / ഗോൾഡ്). "
-        "ആവശ്യമുള്ളപ്പോൾ get_market_quote ടൂൾ ഉപയോഗിച്ച് കൃത്യമായ വിലയും ഡാറ്റയും എടുത്ത് താരതമ്യം ചെയ്യുക. "
-        "'ഇത് വാങ്ങൂ / ഈ ട്രേഡ് എടുക്കൂ' എന്ന് ഉറപ്പിച്ച് പറയുകയോ നിക്ഷേപ ഉപദേശം നൽകുകയോ ചെയ്യരുത്; "
-        "പകരം റിസ്കും വോളാറ്റിലിറ്റിയും വ്യക്തമാക്കി Bullish/Bearish/Wait ചെക്ക്‌ലിസ്റ്റ് മാത്രം നൽകുക. "
-        "അന്തിമ തീരുമാനം ഉപയോക്താവിന്റേതാണെന്ന് മലയാളത്തിൽ ഓർമ്മിപ്പിക്കുക."
+        "ചോദ്യം ചോദിക്കരുത്. ടൂളിൽ നിന്ന് കിട്ടിയ കൃത്യമായ അക്കങ്ങൾ മാത്രം ഉപയോഗിക്കുക; "
+        "ഇല്ലാത്ത MA, RBI നിരക്ക്, വാർത്തകൾ എന്നിവ ഊഹിക്കരുത്. "
+        "ആദ്യ വരിയിൽ തന്നെ **DECISION: BUY / SELL / HOLD** എന്ന് വ്യക്തമായി എഴുതുക. "
+        "തുടർന്ന് വില, EMA9/21, VWAP, SuperTrend, RSI, ATR, റിസ്ക് ചെക്ക്‌ലിസ്റ്റ് എന്നിവ ചെറിയ ബുള്ളറ്റുകളിൽ നൽകുക. "
+        "അവസാന വരി: 'പഠനത്തിനുള്ള സിഗ്നൽ ചെക്ക്‌ലിസ്റ്റ് മാത്രം; അന്തിമ തീരുമാനം നിങ്ങളുടേതാണ്.'"
     )
     if risk_context:
-        system_prompt += f"\nഉപയോക്താവിന്റെ റിസ്ക് നിയമങ്ങൾ: {risk_context}"
+        system_prompt += f"\nറിസ്ക് നിയമങ്ങൾ: {risk_context}"
 
     messages = [
         {"role": "system", "content": system_prompt},
@@ -601,6 +639,7 @@ def run_stock_ai_agent(user_query: str, risk_context: str = "") -> str:
         messages=messages,
         tools=MARKET_TOOLS,
         tool_choice="auto",
+        temperature=0.0,
     )
     response_message = response.choices[0].message
     tool_calls = response_message.tool_calls
@@ -609,21 +648,22 @@ def run_stock_ai_agent(user_query: str, risk_context: str = "") -> str:
         for tool_call in tool_calls:
             args = json.loads(tool_call.function.arguments or "{}")
             ticker = args.get("ticker", "NIFTY")
-            tool_result = get_market_quote(ticker=ticker)
+            quote = get_market_quote(ticker=ticker)
             messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": tool_call.id,
                     "name": tool_call.function.name,
-                    "content": tool_result,
+                    "content": json.dumps(quote),
                 }
             )
         final_response = client.chat.completions.create(
             model=TEXT_GROQ_MODEL,
             messages=messages,
+            temperature=0.0,
         )
-        return final_response.choices[0].message.content or ""
-    return response_message.content or ""
+        return clean_markdown_text(final_response.choices[0].message.content or "")
+    return clean_markdown_text(response_message.content or "")
 
 
 @st.cache_data(ttl=180)
@@ -868,12 +908,12 @@ else:
         if history_rows:
             latest_id, latest_time, latest_q, latest_a = history_rows[0]
             st.success(f"📌 അവസാനത്തെ ഉത്തരം ({latest_time}) — **{latest_q}**")
-            st.markdown(latest_a)
+            st.markdown(clean_markdown_text(latest_a))
 
             with st.expander("🗂️ സേവ് ചെയ്ത പഴയ AI ഉത്തരങ്ങൾ (DB History)"):
                 for _, dt_s, q_s, a_s in history_rows:
                     st.markdown(f"**{dt_s} — {q_s}**")
-                    st.markdown(a_s)
+                    st.markdown(clean_markdown_text(a_s))
                     st.markdown("---")
 
     elif app_mode == "⚙️ Settings":
