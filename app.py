@@ -523,20 +523,22 @@ MARKET_TOOLS = [
 ]
 
 
-def run_stock_ai_agent(user_query: str) -> str:
+def run_stock_ai_agent(user_query: str, risk_context: str = "") -> str:
     client = get_groq_client()
     if not client:
         return "⚠️ `GROQ_API_KEY` Streamlit Secrets-ൽ സജ്ജീകരിച്ചിട്ടില്ല."
+    system_prompt = (
+        "നീ ഒരു മാർക്കറ്റ് അനലിസ്റ്റ് ഏജന്റാണ് (സ്റ്റോക്കുകൾ, ഇൻഡക്സുകൾ, ക്രൂഡ് ഓയിൽ / ഗോൾഡ്). "
+        "ആവശ്യമുള്ളപ്പോൾ get_market_quote ടൂൾ ഉപയോഗിച്ച് കൃത്യമായ വിലയും ഡാറ്റയും എടുത്ത് താരതമ്യം ചെയ്യുക. "
+        "'ഇത് വാങ്ങൂ / ഈ ട്രേഡ് എടുക്കൂ' എന്ന് ഉറപ്പിച്ച് പറയുകയോ നിക്ഷേപ ഉപദേശം നൽകുകയോ ചെയ്യരുത്; "
+        "പകരം റിസ്കും വോളാറ്റിലിറ്റിയും വ്യക്തമാക്കി Bullish/Bearish/Wait ചെക്ക്‌ലിസ്റ്റ് മാത്രം നൽകുക. "
+        "അന്തിമ തീരുമാനം ഉപയോക്താവിന്റേതാണെന്ന് മലയാളത്തിൽ ഓർമ്മിപ്പിക്കുക."
+    )
+    if risk_context:
+        system_prompt += f"\nഉപയോക്താവിന്റെ റിസ്ക് നിയമങ്ങൾ: {risk_context}"
+
     messages = [
-        {
-            "role": "system",
-            "content": (
-                "നീ ഒരു മാർക്കറ്റ് അനലിസ്റ്റ് ഏജന്റാണ് (സ്റ്റോക്കുകൾ, ഇൻഡക്സുകൾ, "
-                "ക്രൂഡ് ഓയിൽ / ഗോൾഡ് കമ്മോഡിറ്റികൾ). ആവശ്യമുള്ളപ്പോൾ get_market_quote "
-                "ടൂൾ ഉപയോഗിച്ച് കൃത്യമായ വില എടുക്കുക. നിക്ഷേപ ഉപദേശങ്ങൾ നൽകരുത്, "
-                "ഡാറ്റ മാത്രം ലളിതമായി മലയാളത്തിൽ വിശദീകരിക്കുക."
-            ),
-        },
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_query},
     ]
     response = client.chat.completions.create(
@@ -788,12 +790,17 @@ else:
     elif app_mode == "🤖 AI Agent":
         st.header("📈 Stock, Index & Commodity AI Agent (Groq)")
         user_query = st.text_input(
-            "ഏത് സ്റ്റോക്ക് / ഇൻഡക്സ് / കമ്മോഡിറ്റിയെക്കുറിച്ചാണ് അറിയേണ്ടത്? (ഉദാ: NIFTY, BANKNIFTY, SENSEX, CRUDEOIL, GOLD, RELIANCE.NS)"
+            "ഏത് സ്റ്റോക്ക് / ഇൻഡക്സ് / കമ്മോഡിറ്റിയെക്കുറിച്ചാണ് അറിയേണ്ടത്? (ഉദാ: NIFTY, BANKNIFTY, CRUDEOIL, RELIANCE.NS)"
+        )
+        risk_ctx = (
+            f"Max Daily Loss: ₹{st.session_state.daily_max_loss:.0f}, "
+            f"Target: ₹{st.session_state.daily_target_profit:.0f}, "
+            f"Kill Switch: {'LOCKED' if kill_locked else 'OPEN'}, Rule: One-Day One Trade"
         )
         if st.button("വിശകലനം ചെയ്യുക") and user_query:
             with st.spinner("ഡാറ്റ ശേഖരിക്കുന്നു..."):
                 try:
-                    answer = run_stock_ai_agent(user_query)
+                    answer = run_stock_ai_agent(user_query, risk_context=risk_ctx)
                     st.write(answer)
                 except Exception as e:
                     st.error(f"AI Agent error: {e}")
