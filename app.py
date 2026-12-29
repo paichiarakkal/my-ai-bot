@@ -17,7 +17,6 @@ from streamlit_autorefresh import st_autorefresh
 
 # --- 1. CONFIG & SETTINGS ---
 st.set_page_config(page_title="PAICHI AI TRADING v16.2", layout="wide")
-st_autorefresh(interval=60000, key="auto_refresh")
 
 GST = timezone(timedelta(hours=4))
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -84,8 +83,50 @@ def init_db():
             notes TEXT DEFAULT ''
         )
     """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS ai_agent_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            user_name TEXT NOT NULL,
+            query TEXT NOT NULL,
+            answer TEXT NOT NULL
+        )
+    """)
     conn.commit()
     conn.close()
+
+
+def save_ai_history(user_name: str, query: str, answer: str):
+    now_str = datetime.now(IST).strftime("%Y-%m-%d %I:%M %p IST")
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT INTO ai_agent_history (created_at, user_name, query, answer)
+        VALUES (?, ?, ?, ?)
+        """,
+        (now_str, user_name, query, answer),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_ai_history(user_name: str, limit: int = 10) -> list:
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT id, created_at, query, answer
+        FROM ai_agent_history
+        WHERE user_name = ?
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        (user_name, limit),
+    )
+    rows = cur.fetchall()
+    conn.close()
+    return rows
 
 
 def add_journal_trade(
@@ -275,6 +316,8 @@ st.markdown(
 for key, default in [
     ("auth", False),
     ("user", ""),
+    ("current_mode", "📊 Signals"),
+    ("auto_refresh_enabled", False),
     ("last_entry_plan", None),
     ("auto_wa_alerts", True),
     ("aplus_strict", True),
@@ -475,24 +518,36 @@ def get_market_quote(ticker: str) -> str:
     symbol = MARKET_MAP.get(clean, clean)
 
     stock = yf.Ticker(symbol)
-    info = stock.info or {}
-    hist = stock.history(period="2d")
-
+    hist = stock.history(period="5d")
     last_close = float(hist["Close"].iloc[-1]) if not hist.empty else None
-    prev_close = float(hist["Close"].iloc[-2]) if len(hist) >= 2 else info.get("previousClose")
-    currency = info.get("currency") or (
+    prev_close = float(hist["Close"].iloc[-2]) if len(hist) >= 2 else None
+
+    short_name = clean
+    pe_ratio = None
+    currency = (
         "INR"
         if symbol.startswith("^NSE") or symbol.startswith("^BSE") or symbol.endswith(".NS")
         else "USD"
     )
+    try:
+        info = stock.info or {}
+        short_name = info.get("shortName") or clean
+        pe_ratio = info.get("trailingPE")
+        currency = info.get("currency") or currency
+        if last_close is None:
+            last_close = info.get("currentPrice") or info.get("regularMarketPrice")
+        if prev_close is None:
+            prev_close = info.get("previousClose")
+    except Exception:
+        pass
 
     data = {
         "input": ticker,
         "symbol": symbol,
-        "name": info.get("shortName") or clean,
-        "current_price": info.get("currentPrice") or info.get("regularMarketPrice") or last_close,
+        "name": short_name,
+        "current_price": last_close,
         "previous_close": prev_close,
-        "pe_ratio": info.get("trailingPE"),
+        "pe_ratio": pe_ratio,
         "currency": currency,
     }
     return json.dumps(data)
@@ -571,7 +626,7 @@ def run_stock_ai_agent(user_query: str, risk_context: str = "") -> str:
     return response_message.content or ""
 
 
-@st.cache_data(ttl=55)
+@st.cache_data(ttl=180)
 def get_market_advisor(selected_symbols: dict, strict_mode: bool) -> list:
     results = []
     for name, sym in selected_symbols.items():
@@ -640,6 +695,10 @@ else:
         "Go to",
         ["📊 Signals", "📈 Chart", "📝 Journal", "🧮 Calculator", "🤖 AI Agent", "⚙️ Settings"],
     )
+    st.session_state.current_mode = app_mode
+
+    if app_mode == "📊 Signals" and st.session_state.auto_refresh_enabled:
+        st_autorefresh(interval=300000, key="auto_refresh_signals")
 
     with st.sidebar:
         st.markdown("---")
@@ -801,11 +860,27 @@ else:
             with st.spinner("ഡാറ്റ ശേഖരിക്കുന്നു..."):
                 try:
                     answer = run_stock_ai_agent(user_query, risk_context=risk_ctx)
-                    st.write(answer)
                 except Exception as e:
-                    st.error(f"AI Agent error: {e}")
+                    answer = f"AI Agent error: {e}"
+                save_ai_history(curr_user, user_query, answer)
+
+        history_rows = get_ai_history(curr_user, limit=10)
+        if history_rows:
+            latest_id, latest_time, latest_q, latest_a = history_rows[0]
+            st.success(f"📌 അവസാനത്തെ ഉത്തരം ({latest_time}) — **{latest_q}**")
+            st.markdown(latest_a)
+
+            with st.expander("🗂️ സേവ് ചെയ്ത പഴയ AI ഉത്തരങ്ങൾ (DB History)"):
+                for _, dt_s, q_s, a_s in history_rows:
+                    st.markdown(f"**{dt_s} — {q_s}**")
+                    st.markdown(a_s)
+                    st.markdown("---")
 
     elif app_mode == "⚙️ Settings":
+        st.session_state.auto_refresh_enabled = st.toggle(
+            "🔄 Auto Refresh (Signals only, 5 min)",
+            value=st.session_state.auto_refresh_enabled,
+        )
         st.session_state.aplus_strict = st.toggle("🎯 Enable A+ Strict Filter", value=st.session_state.aplus_strict)
         st.session_state.auto_wa_alerts = st.toggle("📲 Auto WhatsApp Alerts", value=st.session_state.auto_wa_alerts)
         st.session_state.daily_max_loss = st.number_input("Daily Max Risk (₹)", min_value=500.0, value=float(st.session_state.daily_max_loss), step=250.0)
